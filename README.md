@@ -1,0 +1,69 @@
+# Sealed deck sim
+
+`sealed_sim.py` reads your pool and your opponent's pool, has Claude build your 2–3 best decks and predict their 2–3 most likely decks, then plays every matchup in Forge on your computer.
+
+## One-time setup
+
+1. **Python 3.9+.** The script uses only the standard library, so there's nothing to pip install.
+2. **Forge.** Download the latest release from https://github.com/Card-Forge/forge/releases and unzip it. Use a recent build so the Star Trek cards are included. Forge needs **Java 17 or newer**. Find the file named like `forge-gui-desktop-<version>-jar-with-dependencies.jar` in the Forge folder; that's what `--forge` points to.
+3. **Either** an API key from the Claude Console (set it as `ANTHROPIC_API_KEY`), **or** skip the API and use `--manual` to paste a prompt into a Claude chat.
+
+## Run it
+
+Pool files can be the CSV export you already use, or a plain list like `2 Horta`.
+
+**With an API key** (one command does everything):
+
+```
+# Windows (PowerShell)
+$env:ANTHROPIC_API_KEY = "sk-ant-..."
+python sealed_sim.py all --mine my_pool.csv --opp opp_pool.csv --forge "C:\Forge\forge-gui-desktop-2.0.xx-jar-with-dependencies.jar" --games 1000
+
+# Mac / Linux
+export ANTHROPIC_API_KEY="sk-ant-..."
+python3 sealed_sim.py all --mine my_pool.csv --opp opp_pool.csv --forge ~/Forge/forge-gui-desktop-2.0.xx-jar-with-dependencies.jar --games 1000
+```
+
+**Step by step** (lets you read and edit the decks before simulating):
+
+```
+python sealed_sim.py build --mine my_pool.csv --opp opp_pool.csv
+#   -> review run/decks.md; edit any run/decks/*.dck by hand if you like
+python sealed_sim.py sim --forge <path to Forge jar> --games 1000
+```
+
+**Without an API key**:
+
+```
+python sealed_sim.py build --mine my_pool.csv --opp opp_pool.csv --manual
+#   -> paste run/prompt.md into a Claude chat, save its JSON reply as reply.json
+python sealed_sim.py import --reply reply.json
+python sealed_sim.py sim --forge <path to Forge jar> --games 1000
+```
+
+## Output (in the `run` folder)
+
+| File | What it is |
+|---|---|
+| `decks.md` | Every deck with its game plan and, for the opponent, how likely Claude thinks it is |
+| `decks/*.dck` | The Forge deck files |
+| `results.txt` / `results.csv` | Your win % in each matchup with a 95% range, plus one number weighted by how likely each opponent deck is |
+| `logs/` | Forge's raw output for every batch |
+
+## Useful options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--games` | 1000 | Games per matchup |
+| `--workers` | 2 | Forge processes at once. Each uses about 2 GB of memory; raise it if your PC has spare cores and RAM |
+| `--batch` | 50 | Games per Forge launch. Seats alternate between batches so neither deck always goes first |
+| `--model` | claude-opus-5-5 | Use `claude-sonnet-5-5` for a cheaper build step |
+| `--notes` | | Extra context for Claude, e.g. `--notes "they played mono-red last week"` |
+| `--out` | run | Output folder. Use a new one per opponent |
+| `--fresh` | off | Ignore earlier logs. Without it, re-running `sim` resumes where it stopped |
+
+## If something goes wrong
+
+- **"Forge did not report a game result"**: the script runs one test game first and shows Forge's output. The usual causes are a wrong path, Java older than 17, or a card your Forge version doesn't have yet (update Forge).
+- **Many games with "no result"**: some games hit the time limit. Try `--game-timeout 600`.
+- **Deck problems after `import`**: paste the listed problems back into the chat and ask Claude to fix the JSON.

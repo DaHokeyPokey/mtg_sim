@@ -1,0 +1,642 @@
+#!/usr/bin/env python3
+"""
+sealed_sim.py - Predict sealed decks with Claude, then test them in Forge.
+
+  build   Read both pools, fetch card text from Scryfall, ask Claude for 2-3
+          decks per pool, check them against the pools, write Forge .dck files.
+          With --manual it skips the API: it writes prompt.md for you to paste
+          into a Claude chat, and you load the reply with the import command.
+  import  Load a JSON reply pasted from a Claude chat (after build --manual).
+  sim     Play every (my deck x their deck) matchup in Forge's headless
+          simulator and print a win-rate table.
+  all     build, then sim.
+
+Only the Python standard library is used. Needs Python 3.9+, and Java for Forge.
+"""
+import argparse
+import csv
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+BASICS = {"plains", "island", "swamp", "mountain", "forest", "wastes"}
+SCRYFALL_COLLECTION = "https://api.scryfall.com/cards/collection"
+ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
+DEFAULT_MODEL = "claude-opus-5-5"
+USER_AGENT = "sealed-sim/1.0 (personal sealed deckbuilding script)"
+
+# Forge prints these lines in sim mode (forge-gui-desktop/.../SimulateMatch.java).
+# Players are named "Ai(1)-<deck name>" and "Ai(2)-<deck name>" in the order given.
+RESULT_RE = re.compile(r"Game Result: Game (\d+) ended in (\d+) ms\. Ai\((\d+)\)-.*? has won!")
+DRAW_RE = re.compile(r"Game Result: Game (\d+) ended in a Draw")
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+
+# --------------------------------------------------------------------------- pools
+
+def load_pool(path):
+    """Read a pool file. Accepts a CSV export with Quantity/Name/Set code/
+    Collector number/Scryfall ID columns, or a plain list like '2 Horta'."""
+    text = Path(path).read_text(encoding="utf-8-sig")
+    lines = [l for l in text.splitlines() if l.strip()]
+    entries = []
+    if lines and "," in lines[0] and "name" in lines[0].lower():
+        for row in csv.DictReader(lines):
+            row = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
+            name = row.get("name")
+            if not name:
+                continue
+            entries.append({
+                "qty": int(row.get("quantity") or row.get("count") or row.get("qty") or 1),
+                "name": name,
+                "set": row.get("set code") or row.get("set") or "",
+                "number": row.get("collector number") or "",
+                "id": row.get("scryfall id") or "",
+            })
+    else:
+        for line in lines:
+            line = line.strip()
+            if line.startswith(("#", "//")) or line.lower() in ("deck", "sideboard"):
+                continue
+            m = re.match(r"^(\d+)\s*x?\s+(.+?)(?:\s+\((\w+)\)(?:\s+(\S+))?)?$", line)
+            if m:
+                entries.append({"qty": int(m.group(1)), "name": m.group(2).strip(),
+                                "set": m.group(3) or "", "number": m.group(4) or "", "id": ""})
+            else:
+                entries.append({"qty": 1, "name": line, "set": "", "number": "", "id": ""})
+    if not entries:
+        sys.exit(f"No cards found in {path}")
+    return entries
+
+
+def http_json(url, payload=None, headers=None, timeout=60):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data, headers=headers or {},
+                                 method="POST" if data is not None else "GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def slim_card(card):
+    faces = card.get("card_faces") or [card]
+    text = " // ".join(f.get("oracle_text", "") for f in faces).replace("\n", " / ")
+    cost = card.get("mana_cost") or " // ".join(f.get("mana_cost", "") for f in faces if f.get("mana_cost"))
+    pts = [f"{f['power']}/{f['toughness']}" for f in faces if "power" in f]
+    name = card["name"]
+    if card.get("layout") in ("transform", "modal_dfc", "flip", "adventure"):
+        name = faces[0]["name"]  # Forge looks these up by front face
+    return {
+        "name": name,
+        "cost": cost,
+        "mv": card.get("cmc", 0),
+        "type": card.get("type_line", ""),
+        "pt": " // ".join(pts),
+        "rarity": card.get("rarity", ""),
+        "colors": "".join(card.get("color_identity", [])) or "C",
+        "text": text,
+    }
+
+
+def fetch_card_data(entries, cache_path):
+    """Look up every non-basic card on Scryfall (75 per request) and cache it."""
+    cache = {"by_id": {}, "by_name": {}}
+    if cache_path.exists():
+        cache = json.loads(cache_path.read_text(encoding="utf-8"))
+
+    def known(e):
+        return (e["id"] and e["id"] in cache["by_id"]) or e["name"].lower() in cache["by_name"]
+
+    todo, seen = [], set()
+    for e in entries:
+        k = e["id"] or e["name"].lower()
+        if e["name"].lower() in BASICS or known(e) or k in seen:
+            continue
+        seen.add(k)
+        todo.append(e)
+
+    for i in range(0, len(todo), 75):
+        batch = todo[i:i + 75]
+        ids = []
+        for e in batch:
+            if e["id"]:
+                ids.append({"id": e["id"]})
+            elif e["set"] and e["number"]:
+                ids.append({"set": e["set"].lower(), "collector_number": e["number"]})
+            else:
+                ids.append({"name": e["name"]})
+        print(f"  Scryfall: looking up {len(ids)} cards...")
+        try:
+            resp = http_json(SCRYFALL_COLLECTION, {"identifiers": ids},
+                             {"User-Agent": USER_AGENT, "Accept": "application/json",
+                              "Content-Type": "application/json"})
+        except urllib.error.HTTPError as err:
+            sys.exit(f"Scryfall error {err.code}: {err.read().decode(errors='replace')[:300]}")
+        for card in resp.get("data", []):
+            s = slim_card(card)
+            cache["by_id"][card["id"]] = s
+            cache["by_name"][s["name"].lower()] = s
+            cache["by_name"][card["name"].lower()] = s
+        for nf in resp.get("not_found", []):
+            print(f"  WARNING: Scryfall could not find {nf}")
+        time.sleep(0.15)  # Scryfall asks for ~10 requests/second at most
+
+    cache_path.write_text(json.dumps(cache, indent=1), encoding="utf-8")
+    return cache
+
+
+def build_pool(entries, cache):
+    """Combine duplicate rows into {name: {"qty": n, "card": info}}; basics are skipped."""
+    pool = {}
+    for e in entries:
+        if e["name"].lower() in BASICS:
+            continue
+        info = (e["id"] and cache["by_id"].get(e["id"])) or cache["by_name"].get(e["name"].lower())
+        if info is None:
+            info = {"name": e["name"], "cost": "?", "mv": 0, "type": "?", "pt": "", "rarity": "",
+                    "colors": "?", "text": "(card text not found)"}
+        name = info["name"]
+        pool.setdefault(name, {"qty": 0, "card": info})
+        pool[name]["qty"] += e["qty"]
+    return pool
+
+
+def pool_to_text(pool, title):
+    rows = sorted(pool.values(), key=lambda p: (p["card"]["colors"], p["card"]["mv"], p["card"]["name"]))
+    total = sum(p["qty"] for p in rows)
+    out = [f"=== {title}: {total} cards, plus unlimited basic lands ==="]
+    for p in rows:
+        c = p["card"]
+        bits = [f"{p['qty']}x {c['name']}", c["cost"] or "no cost", c["type"]]
+        if c["pt"]:
+            bits.append(c["pt"])
+        bits += [c["rarity"], c["text"]]
+        out.append(" | ".join(b for b in bits if b))
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------------- Claude
+
+SYSTEM_PROMPT = """You are an expert Magic: The Gathering Limited player helping with a sealed league.
+Each player registers a deck of at least 40 cards from their own pool plus any number of basic lands.
+
+Build like a strong sealed player:
+- Usually two colors, with a light splash only for a bomb or premium removal backed by fixing.
+- About 16-17 lands, or 16 when the deck has landcyclers or very few expensive cards. Count lands
+  you play as part of the 40, and list basic lands explicitly in the deck.
+- About 14-17 creatures, a curve with enough 2- and 3-drops, few cards costing 6+.
+- Priorities: bombs, then efficient removal, then evasion and solid creatures, then synergy.
+- Split basics by the colored mana symbols the deck needs; double-pip costs need more sources.
+
+For the opponent, predict the decks a competent player would most likely register from their pool,
+not decks built to beat this player. Give each opponent deck a likelihood; together they should sum to
+about 1. For the user's own pool, give the 2-3 strongest distinct builds (likelihood 0).
+
+Use only cards from the right pool and never more copies than the pool has. Use exact card names.
+Write your analysis first, then submit the decks with the submit_decks tool."""
+
+DECK_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "name": {"type": "string", "description": "Short label, e.g. 'RG Landfall'"},
+        "colors": {"type": "string", "description": "e.g. 'RG' or 'BR splash G'"},
+        "likelihood": {"type": "number",
+                       "description": "Opponent decks: probability (0-1) they register it. Own decks: 0."},
+        "plan": {"type": "string", "description": "2-4 sentences: how it wins, key cards, weaknesses."},
+        "main": {
+            "type": "array",
+            "description": "Every card in the 40+, including basic lands.",
+            "items": {
+                "type": "object",
+                "properties": {"count": {"type": "integer"}, "name": {"type": "string"}},
+                "required": ["count", "name"],
+            },
+        },
+        "sideboard_notes": {"type": "string", "description": "Optional swaps worth considering."},
+    },
+    "required": ["name", "colors", "likelihood", "plan", "main"],
+}
+
+SUBMIT_TOOL = {
+    "name": "submit_decks",
+    "description": "Submit the user's recommended builds and the opponent's predicted builds.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "analysis": {"type": "string",
+                         "description": "Brief analysis of both pools: deepest colors, bombs, removal."},
+            "my_decks": {"type": "array", "items": DECK_SCHEMA},
+            "opponent_decks": {"type": "array", "items": DECK_SCHEMA},
+        },
+        "required": ["analysis", "my_decks", "opponent_decks"],
+    },
+}
+
+
+def build_user_prompt(my_pool, opp_pool, notes):
+    parts = [pool_to_text(my_pool, "MY POOL"), "", pool_to_text(opp_pool, "OPPONENT'S POOL"), ""]
+    if notes:
+        parts += ["Extra notes from the user:", notes, ""]
+    parts.append("Build 2-3 decks for MY POOL and predict the opponent's 2-3 most likely decks.")
+    return "\n".join(parts)
+
+
+def call_claude(messages, model, api_key, max_tokens=16000):
+    body = {
+        "model": model,
+        "max_tokens": max_tokens,
+        "system": SYSTEM_PROMPT,
+        "tools": [SUBMIT_TOOL],
+        "tool_choice": {"type": "tool", "name": "submit_decks"},
+        "messages": messages,
+    }
+    headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01",
+               "content-type": "application/json"}
+    for attempt in range(5):
+        try:
+            return http_json(ANTHROPIC_URL, body, headers, timeout=600)
+        except urllib.error.HTTPError as err:
+            detail = err.read().decode(errors="replace")[:500]
+            if err.code in (429, 500, 502, 503, 529) and attempt < 4:
+                wait = 10 * (attempt + 1)
+                print(f"  API busy ({err.code}), retrying in {wait}s...")
+                time.sleep(wait)
+                continue
+            sys.exit(f"Claude API error {err.code}: {detail}")
+    sys.exit("Claude API kept failing; try again later.")
+
+
+def find_tool_use(response):
+    for block in response.get("content", []):
+        if block.get("type") == "tool_use" and block.get("name") == "submit_decks":
+            return block
+    sys.exit("Claude's reply did not contain decks:\n" + json.dumps(response)[:1000])
+
+
+# --------------------------------------------------------------------------- validation
+
+def validate_deck(deck, pool):
+    lookup = {n.lower(): n for n in pool}
+    errors, total, used = [], 0, {}
+    for item in deck.get("main", []):
+        name, count = str(item.get("name", "")).strip(), int(item.get("count", 0))
+        total += count
+        if name.lower() in BASICS:
+            continue
+        real = lookup.get(name.lower())
+        if real is None:
+            errors.append(f'"{name}" is not in this pool')
+            continue
+        item["name"] = real  # normalise capitalisation
+        used[real] = used.get(real, 0) + count
+    for real, count in used.items():
+        if count > pool[real]["qty"]:
+            errors.append(f'{count}x "{real}" but the pool only has {pool[real]["qty"]}')
+    if total < 40:
+        errors.append(f"only {total} cards (needs at least 40)")
+    return errors
+
+
+def validate_all(result, my_pool, opp_pool):
+    problems = []
+    for side, pool, key in (("My", my_pool, "my_decks"), ("Opponent", opp_pool, "opponent_decks")):
+        if not result.get(key):
+            problems.append(f"{side} decks: none submitted")
+        for deck in result.get(key, []):
+            for err in validate_deck(deck, pool):
+                problems.append(f"{side} deck '{deck.get('name')}': {err}")
+    return problems
+
+
+# --------------------------------------------------------------------------- deck files
+
+def slug(text):
+    return re.sub(r"[^A-Za-z0-9]+", "-", text).strip("-")[:40] or "deck"
+
+
+def write_decks(result, out_dir):
+    deck_dir = out_dir / "decks"
+    deck_dir.mkdir(parents=True, exist_ok=True)
+    plan = {"analysis": result.get("analysis", ""), "mine": [], "theirs": []}
+    summary = ["# Deck plan", "", result.get("analysis", ""), ""]
+    for side, key, prefix in (("mine", "my_decks", "Me"), ("theirs", "opponent_decks", "Opp")):
+        decks = result[key]
+        if side == "theirs":
+            total = sum(max(float(d.get("likelihood") or 0), 0) for d in decks)
+            for d in decks:
+                d["likelihood"] = (max(float(d.get("likelihood") or 0), 0) / total) if total else 1 / len(decks)
+        for i, d in enumerate(decks, 1):
+            label = f"{prefix}{i} {d['name']}"
+            fname = f"{prefix.lower()}{i}_{slug(d['name'])}.dck"
+            lines = ["[metadata]", f"Name={slug(label)}", "[Main]"]
+            lines += [f"{int(it['count'])} {it['name']}" for it in d["main"]]
+            lines += ["[Sideboard]", ""]
+            (deck_dir / fname).write_text("\n".join(lines), encoding="utf-8")
+            plan[side].append({"label": label, "file": fname, "likelihood": d.get("likelihood", 0),
+                               "colors": d.get("colors", ""), "plan": d.get("plan", "")})
+            summary += [f"## {label} ({d.get('colors', '')})"
+                        + (f" - likelihood {d['likelihood']:.0%}" if side == "theirs" else ""), "",
+                        d.get("plan", ""), ""]
+            summary += [f"    {int(it['count'])} {it['name']}" for it in d["main"]]
+            if d.get("sideboard_notes"):
+                summary += ["", f"Sideboard: {d['sideboard_notes']}"]
+            summary.append("")
+    (out_dir / "plan.json").write_text(json.dumps(plan, indent=2), encoding="utf-8")
+    (out_dir / "decks.md").write_text("\n".join(summary), encoding="utf-8")
+    return plan
+
+
+# --------------------------------------------------------------------------- commands
+
+def prepare_pools(args, out_dir):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    mine, theirs = load_pool(args.mine), load_pool(args.opp)
+    print("Fetching card text from Scryfall...")
+    cache = fetch_card_data(mine + theirs, out_dir / "card_cache.json")
+    my_pool, opp_pool = build_pool(mine, cache), build_pool(theirs, cache)
+    (out_dir / "pools.json").write_text(json.dumps({"mine": my_pool, "theirs": opp_pool}, indent=1),
+                                        encoding="utf-8")
+    return my_pool, opp_pool
+
+
+def finish_decks(result, my_pool, opp_pool, out_dir):
+    problems = validate_all(result, my_pool, opp_pool)
+    if problems:
+        print("Deck problems:\n  " + "\n  ".join(problems))
+        return False
+    plan = write_decks(result, out_dir)
+    print(f"\nWrote {len(plan['mine'])} of your decks and {len(plan['theirs'])} opponent decks to "
+          f"{out_dir / 'decks'}")
+    print(f"Read {out_dir / 'decks.md'} to review them before simulating.")
+    return True
+
+
+def cmd_build(args):
+    out_dir = Path(args.out)
+    my_pool, opp_pool = prepare_pools(args, out_dir)
+    prompt = build_user_prompt(my_pool, opp_pool, args.notes)
+
+    if args.manual:
+        schema = json.dumps(SUBMIT_TOOL["input_schema"], indent=1)
+        system = SYSTEM_PROMPT.replace("submit the decks with the submit_decks tool",
+                                       "give the decks as JSON")
+        text = (system + "\n\n" + prompt + "\n\nReply with ONLY a JSON object matching this "
+                "schema, in one code block:\n```json\n" + schema + "\n```\n")
+        (out_dir / "prompt.md").write_text(text, encoding="utf-8")
+        print(f"\nWrote {out_dir / 'prompt.md'}. Paste it into a Claude chat, save the JSON reply as "
+              f"a file, then run:\n  python sealed_sim.py import --out {out_dir} --reply reply.json")
+        return
+
+    api_key = os.environ.get("ANTHROPIC_API_KEY")
+    if not api_key:
+        sys.exit("Set the ANTHROPIC_API_KEY environment variable, or use --manual.")
+    messages = [{"role": "user", "content": prompt}]
+    print(f"Asking {args.model} to build the decks (this can take a minute or two)...")
+    for round_no in range(3):
+        resp = call_claude(messages, args.model, api_key)
+        block = find_tool_use(resp)
+        usage = resp.get("usage", {})
+        print(f"  tokens used: {usage.get('input_tokens', '?')} in, {usage.get('output_tokens', '?')} out")
+        result = block["input"]
+        (out_dir / "claude_reply.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+        problems = validate_all(result, my_pool, opp_pool)
+        if not problems:
+            break
+        if round_no == 2:
+            sys.exit("Claude's decks still had problems after two fixes:\n  " + "\n  ".join(problems))
+        print("  Fixing deck problems:\n    " + "\n    ".join(problems))
+        messages += [
+            {"role": "assistant", "content": resp["content"]},
+            {"role": "user", "content": [{
+                "type": "tool_result", "tool_use_id": block["id"], "is_error": True,
+                "content": "These decks break the pool rules:\n- " + "\n- ".join(problems)
+                           + "\nFix them and call submit_decks again with all decks.",
+            }]},
+        ]
+    print("\nAnalysis:\n" + result.get("analysis", ""))
+    finish_decks(result, my_pool, opp_pool, out_dir)
+
+
+def cmd_import(args):
+    out_dir = Path(args.out)
+    pools = json.loads((out_dir / "pools.json").read_text(encoding="utf-8"))
+    raw = Path(args.reply).read_text(encoding="utf-8")
+    m = re.search(r"\{.*\}", raw, re.S)  # tolerate ```json fences and surrounding text
+    if not m:
+        sys.exit("No JSON object found in the reply file.")
+    result = json.loads(m.group(0))
+    if not finish_decks(result, pools["mine"], pools["theirs"], out_dir):
+        sys.exit("Ask Claude to fix the problems above, then import again.")
+
+
+def wilson(wins, n, z=1.96):
+    if n == 0:
+        return 0.0, 0.0
+    p = wins / n
+    denom = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / denom
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denom
+    return max(0.0, centre - half), min(1.0, centre + half)
+
+
+def forge_command(forge_path, java_mem):
+    p = Path(forge_path).expanduser().resolve()
+    if not p.exists():
+        sys.exit(f"Forge not found at {p}")
+    if p.suffix.lower() == ".jar":
+        return ["java", f"-Xmx{java_mem}", "-jar", str(p)], p.parent
+    return [str(p)], p.parent
+
+
+def parse_log(text):
+    wins = {1: 0, 2: 0}
+    for m in RESULT_RE.finditer(text):
+        seat = int(m.group(3))
+        if seat in wins:
+            wins[seat] += 1
+    return wins, len(DRAW_RE.findall(text))
+
+
+def run_batch(job, base_cmd, cwd, deck_dir, args):
+    log_path = job["log"]
+    if log_path.exists() and not args.fresh:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+        wins, draws = parse_log(text)
+        if sum(wins.values()) + draws > 0:
+            return job, wins, draws, 0.0, True
+    cmd = base_cmd + ["sim", "-D", str(deck_dir.resolve()), "-d", job["first"], job["second"],
+                      "-n", str(job["games"]), "-f", args.format, "-q"]
+    if args.game_timeout:
+        cmd += ["-c", str(args.game_timeout)]
+    start = time.time()
+    try:
+        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, errors="replace",
+                              timeout=job["games"] * (args.game_timeout or 300) + 600)
+        text = (proc.stdout or "") + "\n--- stderr ---\n" + (proc.stderr or "")
+    except subprocess.TimeoutExpired as exc:
+        text = f"{exc.stdout or ''}\n--- batch timed out ---"
+    log_path.write_text(" ".join(cmd) + "\n\n" + text, encoding="utf-8")
+    wins, draws = parse_log(text)
+    return job, wins, draws, time.time() - start, False
+
+
+def cmd_sim(args):
+    out_dir = Path(args.out)
+    plan_path = out_dir / "plan.json"
+    if not plan_path.exists():
+        sys.exit(f"No {plan_path}; run build (or import) first.")
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    deck_dir, log_dir = out_dir / "decks", out_dir / "logs"
+    log_dir.mkdir(exist_ok=True)
+    base_cmd, cwd = forge_command(args.forge, args.java_mem)
+
+    # Each matchup is split into batches; seat order alternates so neither deck
+    # always sits in the same seat.
+    jobs = []
+    for i, me in enumerate(plan["mine"]):
+        for j, opp in enumerate(plan["theirs"]):
+            remaining, k = args.games, 0
+            while remaining > 0:
+                n = min(args.batch, remaining)
+                me_first = k % 2 == 0
+                jobs.append({
+                    "i": i, "j": j, "games": n, "me_seat": 1 if me_first else 2,
+                    "first": me["file"] if me_first else opp["file"],
+                    "second": opp["file"] if me_first else me["file"],
+                    "log": log_dir / f"m{i + 1}_o{j + 1}_b{k + 1:03d}.log",
+                })
+                remaining -= n
+                k += 1
+
+    # One small batch first, so a broken setup fails fast instead of after hours.
+    print("Checking that Forge runs and can load the decks...")
+    probe = dict(jobs[0], games=1, log=log_dir / "probe.log")
+    _, wins, draws, secs, _ = run_batch(probe, base_cmd, cwd, deck_dir, argparse.Namespace(**{**vars(args), "fresh": True}))
+    if sum(wins.values()) + draws == 0:
+        tail = probe["log"].read_text(encoding="utf-8", errors="replace")[-2500:]
+        sys.exit("Forge did not report a game result. End of its output:\n\n" + tail +
+                 "\n\nCheck the Forge path, that Java 17+ is installed, and that every card in the "
+                 "decks exists in your Forge version.")
+    print(f"  OK - one game (plus Forge start-up) took {secs:.0f}s.")
+
+    total_games = sum(j["games"] for j in jobs)
+    print(f"Running {total_games} games in {len(jobs)} batches with {args.workers} worker(s). "
+          f"Logs go to {log_dir}. Stop with Ctrl+C; re-running resumes from finished batches.")
+
+    stats = {}
+    done_games, started = 0, time.time()
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        futures = [pool.submit(run_batch, job, base_cmd, cwd, deck_dir, args) for job in jobs]
+        for fut in as_completed(futures):
+            job, wins, draws, secs, cached = fut.result()
+            s = stats.setdefault((job["i"], job["j"]), {"me": 0, "opp": 0, "draws": 0, "missing": 0})
+            me_seat = job["me_seat"]
+            s["me"] += wins[me_seat]
+            s["opp"] += wins[3 - me_seat]
+            s["draws"] += draws
+            s["missing"] += max(0, job["games"] - wins[1] - wins[2] - draws)
+            done_games += job["games"]
+            elapsed = time.time() - started
+            eta = elapsed / done_games * (total_games - done_games) if done_games else 0
+            note = " (from earlier run)" if cached else ""
+            print(f"  {done_games}/{total_games} games done{note}, about {eta / 60:.0f} min left")
+
+    report(plan, stats, out_dir)
+
+
+def report(plan, stats, out_dir):
+    rows, lines = [], ["", "RESULTS (your win % per matchup, 95% range, draws excluded)", ""]
+    for i, me in enumerate(plan["mine"]):
+        lines.append(me["label"])
+        expected = 0.0
+        for j, opp in enumerate(plan["theirs"]):
+            s = stats.get((i, j), {"me": 0, "opp": 0, "draws": 0, "missing": 0})
+            n = s["me"] + s["opp"]
+            pct = s["me"] / n if n else 0.0
+            lo, hi = wilson(s["me"], n)
+            expected += pct * opp.get("likelihood", 0)
+            extra = []
+            if s["draws"]:
+                extra.append(f"{s['draws']} draws")
+            if s["missing"]:
+                extra.append(f"{s['missing']} games with no result")
+            lines.append(f"  vs {opp['label']:<32} {pct:6.1%}  ({lo:.0%}-{hi:.0%}, {n} games)"
+                         + (f"  [{', '.join(extra)}]" if extra else ""))
+            rows.append({"my_deck": me["label"], "opponent_deck": opp["label"],
+                         "opponent_likelihood": round(opp.get("likelihood", 0), 3),
+                         "my_wins": s["me"], "opp_wins": s["opp"], "draws": s["draws"],
+                         "no_result": s["missing"], "win_pct": round(pct, 4),
+                         "ci_low": round(lo, 4), "ci_high": round(hi, 4)})
+        lines.append(f"  => expected vs this opponent (weighted by likelihood): {expected:.1%}")
+        lines.append("")
+    lines.append("Forge's AI pilots both decks, so use these to compare decks, not as exact odds.")
+    text = "\n".join(lines)
+    print(text)
+    (out_dir / "results.txt").write_text(text, encoding="utf-8")
+    with open(out_dir / "results.csv", "w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"\nSaved {out_dir / 'results.txt'} and {out_dir / 'results.csv'}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    def add_build_args(p):
+        p.add_argument("--mine", required=True, help="your pool (CSV export or text list)")
+        p.add_argument("--opp", required=True, help="opponent's pool (CSV export or text list)")
+        p.add_argument("--model", default=DEFAULT_MODEL, help=f"Claude model (default {DEFAULT_MODEL})")
+        p.add_argument("--notes", default="", help="extra context for Claude, e.g. what they played last week")
+        p.add_argument("--manual", action="store_true",
+                       help="don't call the API; write prompt.md to paste into a Claude chat")
+
+    def add_sim_args(p):
+        p.add_argument("--forge", required=True,
+                       help="path to Forge's forge-gui-desktop-...-jar-with-dependencies.jar (or forge.exe)")
+        p.add_argument("--games", type=int, default=1000, help="games per matchup (default 1000)")
+        p.add_argument("--batch", type=int, default=50, help="games per Forge launch (default 50)")
+        p.add_argument("--workers", type=int, default=2, help="Forge processes at once (default 2)")
+        p.add_argument("--format", default="constructed",
+                       help="Forge game type passed to -f (default constructed; 'sealed' also exists)")
+        p.add_argument("--game-timeout", type=int, default=300,
+                       help="Forge's per-game time limit passed to -c (default 300)")
+        p.add_argument("--java-mem", default="2g", help="Java heap per Forge process (default 2g)")
+        p.add_argument("--fresh", action="store_true", help="ignore logs from earlier runs")
+
+    for name in ("build", "import", "sim", "all"):
+        p = sub.add_parser(name)
+        p.add_argument("--out", default="run", help="output folder (default ./run)")
+        if name in ("build", "all"):
+            add_build_args(p)
+        if name in ("sim", "all"):
+            add_sim_args(p)
+        if name == "import":
+            p.add_argument("--reply", required=True, help="file holding the JSON reply from Claude")
+
+    args = ap.parse_args()
+    if args.command == "build":
+        cmd_build(args)
+    elif args.command == "import":
+        cmd_import(args)
+    elif args.command == "sim":
+        cmd_sim(args)
+    else:
+        if getattr(args, "manual", False):
+            sys.exit("'all' can't use --manual; run build --manual, then import, then sim.")
+        cmd_build(args)
+        cmd_sim(args)
+
+
+if __name__ == "__main__":
+    main()
