@@ -25,6 +25,7 @@ def setUpModule():
 def tearDownModule():
     for p in _patches:
         p.stop()
+    _patches.clear()
 
 
 class TempDirTest(unittest.TestCase):
@@ -70,10 +71,12 @@ class LoadPoolTest(TempDirTest):
         ])
 
     def test_empty_file_exits_with_message(self):
-        path = self.write("empty.txt", "\n# only a comment\n")
-        with self.assertRaises(SystemExit) as cm:
-            sealed_sim.load_pool(path)
-        self.assertEqual(cm.exception.code, f"No cards found in {path}")
+        for text in ("", "\n# only a comment\n"):
+            with self.subTest(text=text):
+                path = self.write("empty.txt", text)
+                with self.assertRaises(SystemExit) as cm:
+                    sealed_sim.load_pool(path)
+                self.assertEqual(cm.exception.code, f"No cards found in {path}")
 
 
 class SlimCardTest(unittest.TestCase):
@@ -125,7 +128,8 @@ class BuildPoolTest(unittest.TestCase):
             {"qty": 5, "name": "Forest", "set": "", "number": "", "id": ""},
             {"qty": 1, "name": "Mystery Card", "set": "", "number": "", "id": ""},
         ]
-        cache = {"by_id": {"id-1": HORTA}, "by_name": {"horta": HORTA}}
+        # A distinct by-name record proves the first row's ID lookup wins.
+        cache = {"by_id": {"id-1": HORTA}, "by_name": {"horta": dict(HORTA, text="By-name record")}}
         self.assertEqual(sealed_sim.build_pool(entries, cache), {
             "Horta": {"qty": 3, "card": HORTA},
             "Mystery Card": {"qty": 1, "card": {
@@ -157,8 +161,10 @@ class ValidateDeckTest(unittest.TestCase):
         ])
 
     def test_validate_all_flags_missing_side_and_labels_errors(self):
+        # Only my pool has Black Lotus, so swapping the pools would hide the opponent error.
+        my_pool = {**POOL, "Black Lotus": {"qty": 40, "card": dict(HORTA, name="Black Lotus")}}
         result = {"my_decks": [], "opponent_decks": [deck((40, "Black Lotus"), name="Bad")]}
-        self.assertEqual(sealed_sim.validate_all(result, POOL, POOL), [
+        self.assertEqual(sealed_sim.validate_all(result, my_pool, POOL), [
             "My decks: none submitted",
             "Opponent deck 'Bad': \"Black Lotus\" is not in this pool",
         ])
