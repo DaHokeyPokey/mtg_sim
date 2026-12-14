@@ -169,6 +169,15 @@ class ValidateDeckTest(unittest.TestCase):
             "Opponent deck 'Bad': \"Black Lotus\" is not in this pool",
         ])
 
+    def test_validate_all_checks_my_decks_against_my_pool(self):
+        # Only the opponent pool has Black Lotus, so checking my decks against it would hide my error.
+        opp_pool = {**POOL, "Black Lotus": {"qty": 40, "card": dict(HORTA, name="Black Lotus")}}
+        result = {"my_decks": [deck((40, "Black Lotus"), name="Mine")], "opponent_decks": []}
+        self.assertEqual(sealed_sim.validate_all(result, POOL, opp_pool), [
+            "My deck 'Mine': \"Black Lotus\" is not in this pool",
+            "Opponent decks: none submitted",
+        ])
+
 
 class SlugTest(unittest.TestCase):
     def test_slug(self):
