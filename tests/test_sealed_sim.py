@@ -1,0 +1,253 @@
+"""Characterization tests: they pin how sealed_sim.py behaves today, before any refactor."""
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import sealed_sim  # noqa: E402
+
+_patches = []
+
+
+def setUpModule():
+    # No test may reach the network or launch Forge.
+    def refuse(*args, **kwargs):
+        raise AssertionError("tests must stub network and Forge calls")
+    _patches.extend([mock.patch.object(sealed_sim, "http_json", refuse),
+                     mock.patch.object(sealed_sim.subprocess, "run", refuse)])
+    for p in _patches:
+        p.start()
+
+
+def tearDownModule():
+    for p in _patches:
+        p.stop()
+    _patches.clear()
+
+
+class TempDirTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+
+    def write(self, name, text, encoding="utf-8"):
+        path = self.dir / name
+        path.write_text(text, encoding=encoding)
+        return path
+
+
+class LoadPoolTest(TempDirTest):
+    def test_csv_export_with_bom(self):
+        path = self.write("pool.csv",
+                          "Quantity,Name,Set code,Collector number,Scryfall ID\n"
+                          "2,Horta,STX,12,abc-123\n"
+                          ",,,,\n"
+                          "1,Plains,STX,250,\n",
+                          encoding="utf-8-sig")
+        self.assertEqual(sealed_sim.load_pool(path), [
+            {"qty": 2, "name": "Horta", "set": "STX", "number": "12", "id": "abc-123"},
+            {"qty": 1, "name": "Plains", "set": "STX", "number": "250", "id": ""},
+        ])
+
+    def test_csv_count_column_and_missing_quantity(self):
+        path = self.write("pool.csv", "Count,Name\n3,Horta\n,Island\n")
+        self.assertEqual([(e["qty"], e["name"]) for e in sealed_sim.load_pool(path)],
+                         [(3, "Horta"), (1, "Island")])
+
+    def test_text_list(self):
+        path = self.write("pool.txt",
+                          "# comment\n// also a comment\nDeck\n2 Horta\n1x Lightning Bolt\n\n"
+                          "3 Island (M21) 263\nSideboard\nLlanowar Elves\n")
+        self.assertEqual(sealed_sim.load_pool(path), [
+            {"qty": 2, "name": "Horta", "set": "", "number": "", "id": ""},
+            {"qty": 1, "name": "Lightning Bolt", "set": "", "number": "", "id": ""},
+            {"qty": 3, "name": "Island", "set": "M21", "number": "263", "id": ""},
+            # Cards after a "Sideboard" line still count as pool cards.
+            {"qty": 1, "name": "Llanowar Elves", "set": "", "number": "", "id": ""},
+        ])
+
+    def test_empty_file_exits_with_message(self):
+        for text in ("", "\n# only a comment\n"):
+            with self.subTest(text=text):
+                path = self.write("empty.txt", text)
+                with self.assertRaises(SystemExit) as cm:
+                    sealed_sim.load_pool(path)
+                self.assertEqual(cm.exception.code, f"No cards found in {path}")
+
+
+class SlimCardTest(unittest.TestCase):
+    def test_single_faced_card(self):
+        card = {"name": "Horta", "mana_cost": "{3}{G}", "cmc": 4.0,
+                "type_line": "Creature — Horta", "oracle_text": "Trample\nWard {2}",
+                "power": "4", "toughness": "4", "rarity": "common", "color_identity": ["G"]}
+        self.assertEqual(sealed_sim.slim_card(card), {
+            "name": "Horta", "cost": "{3}{G}", "mv": 4.0, "type": "Creature — Horta",
+            "pt": "4/4", "rarity": "common", "colors": "G", "text": "Trample / Ward {2}"})
+
+    def test_transform_card_uses_front_face_name(self):
+        card = {"name": "Delver of Secrets // Insectile Aberration", "layout": "transform",
+                "cmc": 1.0, "type_line": "Creature — Human Wizard // Creature — Human Insect",
+                "rarity": "common", "color_identity": ["U"],
+                "card_faces": [
+                    {"name": "Delver of Secrets", "mana_cost": "{U}",
+                     "oracle_text": "Look at the top card.", "power": "1", "toughness": "1"},
+                    {"name": "Insectile Aberration", "mana_cost": "",
+                     "oracle_text": "Flying", "power": "3", "toughness": "2"}]}
+        slim = sealed_sim.slim_card(card)
+        self.assertEqual(slim["name"], "Delver of Secrets")
+        self.assertEqual(slim["cost"], "{U}")
+        self.assertEqual(slim["pt"], "1/1 // 3/2")
+        self.assertEqual(slim["text"], "Look at the top card. // Flying")
+
+    def test_split_card_keeps_full_name_and_colorless_is_c(self):
+        card = {"name": "Fire // Ice", "layout": "split", "mana_cost": "{1}{R} // {1}{U}",
+                "cmc": 4.0, "type_line": "Instant // Instant", "rarity": "uncommon",
+                "color_identity": [],
+                "card_faces": [{"name": "Fire", "mana_cost": "{1}{R}", "oracle_text": "Deal 2."},
+                               {"name": "Ice", "mana_cost": "{1}{U}", "oracle_text": "Tap."}]}
+        slim = sealed_sim.slim_card(card)
+        self.assertEqual(slim["name"], "Fire // Ice")
+        self.assertEqual(slim["cost"], "{1}{R} // {1}{U}")
+        self.assertEqual(slim["colors"], "C")
+        self.assertEqual(slim["pt"], "")
+
+
+HORTA = {"name": "Horta", "cost": "{3}{G}", "mv": 4, "type": "Creature", "pt": "4/4",
+         "rarity": "common", "colors": "G", "text": "Trample"}
+
+
+class BuildPoolTest(unittest.TestCase):
+    def test_combines_rows_skips_basics_and_marks_unknown_cards(self):
+        entries = [
+            {"qty": 2, "name": "Horta", "set": "", "number": "", "id": "id-1"},
+            {"qty": 1, "name": "horta", "set": "", "number": "", "id": ""},
+            {"qty": 5, "name": "Forest", "set": "", "number": "", "id": ""},
+            {"qty": 1, "name": "Mystery Card", "set": "", "number": "", "id": ""},
+        ]
+        # A distinct by-name record proves the first row's ID lookup wins.
+        cache = {"by_id": {"id-1": HORTA}, "by_name": {"horta": dict(HORTA, text="By-name record")}}
+        self.assertEqual(sealed_sim.build_pool(entries, cache), {
+            "Horta": {"qty": 3, "card": HORTA},
+            "Mystery Card": {"qty": 1, "card": {
+                "name": "Mystery Card", "cost": "?", "mv": 0, "type": "?", "pt": "",
+                "rarity": "", "colors": "?", "text": "(card text not found)"}},
+        })
+
+
+POOL = {"Horta": {"qty": 2, "card": HORTA},
+        "Lightning Bolt": {"qty": 1, "card": dict(HORTA, name="Lightning Bolt")}}
+
+
+def deck(*items, name="Test"):
+    return {"name": name, "main": [{"count": c, "name": n} for c, n in items]}
+
+
+class ValidateDeckTest(unittest.TestCase):
+    def test_legal_deck_normalises_names(self):
+        d = deck((2, "horta"), (1, "Lightning Bolt"), (37, "Forest"))
+        self.assertEqual(sealed_sim.validate_deck(d, POOL), [])
+        self.assertEqual(d["main"][0]["name"], "Horta")
+
+    def test_reports_each_problem(self):
+        d = deck((2, "Horta"), (1, "HORTA"), (1, "Black Lotus"), (30, "forest"))
+        self.assertEqual(sealed_sim.validate_deck(d, POOL), [
+            '"Black Lotus" is not in this pool',
+            '3x "Horta" but the pool only has 2',
+            "only 34 cards (needs at least 40)",
+        ])
+
+    def test_validate_all_flags_missing_side_and_labels_errors(self):
+        # Only my pool has Black Lotus, so swapping the pools would hide the opponent error.
+        my_pool = {**POOL, "Black Lotus": {"qty": 40, "card": dict(HORTA, name="Black Lotus")}}
+        result = {"my_decks": [], "opponent_decks": [deck((40, "Black Lotus"), name="Bad")]}
+        self.assertEqual(sealed_sim.validate_all(result, my_pool, POOL), [
+            "My decks: none submitted",
+            "Opponent deck 'Bad': \"Black Lotus\" is not in this pool",
+        ])
+
+    def test_validate_all_checks_my_decks_against_my_pool(self):
+        # Only the opponent pool has Black Lotus, so checking my decks against it would hide my error.
+        opp_pool = {**POOL, "Black Lotus": {"qty": 40, "card": dict(HORTA, name="Black Lotus")}}
+        result = {"my_decks": [deck((40, "Black Lotus"), name="Mine")], "opponent_decks": []}
+        self.assertEqual(sealed_sim.validate_all(result, POOL, opp_pool), [
+            "My deck 'Mine': \"Black Lotus\" is not in this pool",
+            "Opponent decks: none submitted",
+        ])
+
+
+class SlugTest(unittest.TestCase):
+    def test_slug(self):
+        self.assertEqual(sealed_sim.slug("Me1 RG Landfall!"), "Me1-RG-Landfall")
+        self.assertEqual(sealed_sim.slug("Opp2 W/U Fliers"), "Opp2-W-U-Fliers")
+        self.assertEqual(sealed_sim.slug("!!!"), "deck")
+        self.assertEqual(sealed_sim.slug("a" * 50), "a" * 40)
+
+
+class ParseLogTest(unittest.TestCase):
+    def test_counts_wins_by_seat_and_draws(self):
+        text = ("java -jar forge.jar sim ...\n\n"
+                "Game Result: Game 1 ended in 12345 ms. Ai(1)-Me1-RG-Landfall has won!\n"
+                "Game Result: Game 2 ended in 2345 ms. Ai(2)-Opp1-WU-Fliers has won!\n"
+                "Game Result: Game 3 ended in 999 ms. Ai(1)-Me1-RG-Landfall has won!\n"
+                "Game Result: Game 4 ended in a Draw\n")
+        self.assertEqual(sealed_sim.parse_log(text), ({1: 2, 2: 1}, 1))
+
+    def test_no_results(self):
+        self.assertEqual(sealed_sim.parse_log("Exception in thread main"), ({1: 0, 2: 0}, 0))
+
+
+class WilsonTest(unittest.TestCase):
+    def test_known_intervals(self):
+        self.assertEqual(sealed_sim.wilson(0, 0), (0.0, 0.0))
+        lo, hi = sealed_sim.wilson(50, 100)
+        self.assertAlmostEqual(lo, 0.40383, places=4)
+        self.assertAlmostEqual(hi, 0.59617, places=4)
+        lo, hi = sealed_sim.wilson(10, 10)
+        self.assertAlmostEqual(lo, 0.72246, places=4)
+        self.assertAlmostEqual(hi, 1.0, places=9)
+
+
+class WriteDecksTest(TempDirTest):
+    def result(self, opp_likelihoods):
+        land = [{"count": 38, "name": "Forest"}]
+        opp = [{"name": f"Opp Deck {i}", "colors": "WU", "likelihood": lk, "plan": "Fly over.",
+                "main": [{"count": 2, "name": "Horta"}] + land}
+               for i, lk in enumerate(opp_likelihoods, 1)]
+        return {"analysis": "Green is deep.",
+                "my_decks": [{"name": "RG Landfall", "colors": "RG", "likelihood": 0,
+                              "plan": "Ramp and stomp.", "sideboard_notes": "Bring in Bolt.",
+                              "main": [{"count": 2, "name": "Horta"}] + land}],
+                "opponent_decks": opp}
+
+    def test_writes_dck_plan_and_summary(self):
+        plan = sealed_sim.write_decks(self.result([3, 1]), self.dir)
+
+        dck = (self.dir / "decks" / "me1_RG-Landfall.dck").read_text(encoding="utf-8")
+        self.assertEqual(dck, "[metadata]\nName=Me1-RG-Landfall\n[Main]\n2 Horta\n38 Forest\n[Sideboard]\n")
+        self.assertTrue((self.dir / "decks" / "opp2_Opp-Deck-2.dck").exists())
+
+        self.assertEqual(plan, json.loads((self.dir / "plan.json").read_text(encoding="utf-8")))
+        self.assertEqual(plan["analysis"], "Green is deep.")
+        self.assertEqual(plan["mine"], [{"label": "Me1 RG Landfall", "file": "me1_RG-Landfall.dck",
+                                         "likelihood": 0, "colors": "RG", "plan": "Ramp and stomp."}])
+        self.assertEqual([(o["label"], o["file"], o["likelihood"]) for o in plan["theirs"]], [
+            ("Opp1 Opp Deck 1", "opp1_Opp-Deck-1.dck", 0.75),
+            ("Opp2 Opp Deck 2", "opp2_Opp-Deck-2.dck", 0.25),
+        ])
+
+        summary = (self.dir / "decks.md").read_text(encoding="utf-8")
+        for line in ("# Deck plan", "## Me1 RG Landfall (RG)", "    2 Horta",
+                     "Sideboard: Bring in Bolt.", "## Opp1 Opp Deck 1 (WU) - likelihood 75%"):
+            self.assertIn(line, summary.splitlines())
+
+    def test_zero_likelihoods_split_evenly(self):
+        plan = sealed_sim.write_decks(self.result([0, 0]), self.dir)
+        self.assertEqual([o["likelihood"] for o in plan["theirs"]], [0.5, 0.5])
+
+
+if __name__ == "__main__":
+    unittest.main()
