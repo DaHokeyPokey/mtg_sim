@@ -22,10 +22,11 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 BASICS = {"plains", "island", "swamp", "mountain", "forest", "wastes"}
@@ -492,7 +493,19 @@ def has_every_game(text, games):
     return sorted(numbers) == list(range(1, games + 1))
 
 
-def run_batch(job, base_cmd, cwd, deck_dir, args):
+# Held while a Forge process starts and while a stopping run ends them, so none is missed.
+_LAUNCH_LOCK = threading.Lock()
+# How often a wait wakes to check whether the run is stopping (short waits also let Ctrl+C in on Windows).
+_POLL_SECS = 0.5
+# After killing Forge, how long to wait for the rest of its output (a wrapper's leftover Java can hold the pipes).
+_DRAIN_SECS = 10
+
+
+def run_batch(job, base_cmd, cwd, deck_dir, args, stopped, live):
+    """Run one batch in Forge, or reuse its log. None if the run stopped before or during the batch.
+
+    stopped() turns True when the run is ending; each Forge process started is added to live.
+    """
     log_path = job["log"]
     cmd = base_cmd + ["sim", "-D", str(deck_dir.resolve()), "-d", job["first"], job["second"],
                       "-n", str(job["games"]), "-f", args.format, "-q"]
@@ -508,16 +521,142 @@ def run_batch(job, base_cmd, cwd, deck_dir, args):
             if sum(wins.values()) + draws == job["games"]:
                 return job, wins, draws, 0.0, True
     start = time.time()
-    try:
-        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, errors="replace",
-                              timeout=job["games"] * (args.game_timeout or 300) + 600)
-        text = (proc.stdout or "") + "\n--- stderr ---\n" + (proc.stderr or "")
-    except subprocess.TimeoutExpired as exc:
-        text = f"{exc.stdout or ''}\n--- batch timed out ---"
+    with _LAUNCH_LOCK:
+        if stopped():
+            return None
+        proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, errors="replace")
+        live.append(proc)
+    # Monotonic, so a wall-clock change can't shorten or stretch the batch's time limit.
+    deadline = time.monotonic() + job["games"] * (args.game_timeout or 300) + 600
+    killed = False
+    while True:
+        try:
+            stdout, stderr = proc.communicate(timeout=_POLL_SECS)  # retrying after a timeout loses no output
+            break
+        except subprocess.TimeoutExpired:
+            if stopped() or time.monotonic() > deadline:
+                killed = True
+                break
+    if killed:
+        proc.kill()
+        proc.wait()
+        try:
+            stdout, stderr = proc.communicate(timeout=_DRAIN_SECS)
+        except subprocess.TimeoutExpired as exc:
+            # Something else still holds the pipes: keep what was read (raw bytes on POSIX, none on Windows).
+            stdout, stderr = (exc.stdout or b"").decode(errors="replace"), (exc.stderr or b"").decode(errors="replace")
+    with _LAUNCH_LOCK:
+        live.remove(proc)
+    if stopped():
+        return None  # it may have been killed part-way, so write no log a resume could reuse
+    text = (stdout or "") + "\n--- stderr ---\n" + (stderr or "") + ("\n--- batch timed out ---" if killed else "")
     log_path.write_text((fingerprint or "fingerprint: unavailable") + "\n" + " ".join(cmd) + "\n\n" + text,
                         encoding="utf-8")
     wins, draws = parse_log(text)
     return job, wins, draws, time.time() - start, False
+
+
+def run_sim(plan, pairs, args, progress=None, cancel=None):
+    """Play plan["mine"][i] vs plan["theirs"][j] in Forge for each (i, j) in pairs.
+
+    One test game per pair runs first; a pair whose game reports no result raises SimError.
+    progress(done_games, total_games, job, cached, eta_secs) is called after each finished batch.
+    Setting the cancel event stops the run: no new batch starts and the Forge processes it started
+    are killed; finished batch logs stay for a resume. Any error or Ctrl+C stops it the same way.
+    Returns the stats for report(), or None if cancelled. report() expects stats for every pair in
+    the plan: a pair left out shows as 0 games.
+    """
+    out_dir = Path(args.out)
+    deck_dir, log_dir = out_dir / "decks", out_dir / "logs"
+    log_dir.mkdir(exist_ok=True)
+    base_cmd, cwd = forge_command(args.forge, args.java_mem)
+    cancel = cancel or threading.Event()
+
+    # Each matchup is split into batches; seat order alternates so neither deck
+    # always sits in the same seat.
+    jobs, probes = [], []
+    for i, j in pairs:
+        me, opp = plan["mine"][i], plan["theirs"][j]
+        remaining, k = args.games, 0
+        while remaining > 0:
+            n = min(args.batch, remaining)
+            me_first = k % 2 == 0
+            jobs.append({
+                "i": i, "j": j, "games": n, "me_seat": 1 if me_first else 2,
+                "first": me["file"] if me_first else opp["file"],
+                "second": opp["file"] if me_first else me["file"],
+                "log": log_dir / f"m{i + 1}_o{j + 1}_b{k + 1:03d}.log",
+            })
+            if k == 0:
+                probes.append(dict(jobs[-1], games=1, log=log_dir / f"probe_m{i + 1}_o{j + 1}.log"))
+            remaining -= n
+            k += 1
+
+    ending, live = threading.Event(), []
+
+    def stopped():
+        return cancel.is_set() or ending.is_set()
+
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        def finished(batch_jobs, batch_args):
+            """Yield each batch's run_batch result as it finishes, until the run is cancelled."""
+            pending = {pool.submit(run_batch, job, base_cmd, cwd, deck_dir, batch_args, stopped, live)
+                       for job in batch_jobs}
+            while pending and not cancel.is_set():
+                # Short waits keep the main thread able to receive Ctrl+C on Windows.
+                done, pending = wait(pending, timeout=_POLL_SECS, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    result = fut.result()
+                    if result is not None:
+                        yield result
+
+        try:
+            # One game per matchup first, so a broken setup or deck fails fast instead of after hours.
+            print("Checking that Forge runs and can load the decks...")
+            slowest = 0.0
+            for job, wins, draws, secs, _ in finished(probes, argparse.Namespace(**{**vars(args), "fresh": True})):
+                if sum(wins.values()) + draws == 0:
+                    tail = job["log"].read_text(encoding="utf-8", errors="replace")[-2500:]
+                    raise SimError(f"Test game {plan['mine'][job['i']]['label']} vs "
+                                   f"{plan['theirs'][job['j']]['label']}: "
+                                   "Forge did not report a game result. End of its output:\n\n" + tail +
+                                   "\n\nCheck the Forge path, that Java 17+ is installed, and that every card "
+                                   "in the decks exists in your Forge version.")
+                slowest = max(slowest, secs)
+            if cancel.is_set():
+                return None
+            print(f"  OK - one game (plus Forge start-up) took {slowest:.0f}s.")
+
+            total_games = sum(j["games"] for j in jobs)
+            print(f"Running {total_games} games in {len(jobs)} batches with {args.workers} worker(s). "
+                  f"Logs go to {log_dir}. Stop with Ctrl+C; re-running resumes from finished batches.")
+
+            stats = {}
+            done_games, started = 0, time.time()
+            for job, wins, draws, secs, cached in finished(jobs, args):
+                s = stats.setdefault((job["i"], job["j"]), {"me": 0, "opp": 0, "draws": 0, "missing": 0})
+                me_seat = job["me_seat"]
+                s["me"] += wins[me_seat]
+                s["opp"] += wins[3 - me_seat]
+                s["draws"] += draws
+                s["missing"] += max(0, job["games"] - wins[1] - wins[2] - draws)
+                done_games += job["games"]
+                elapsed = time.time() - started
+                eta = elapsed / done_games * (total_games - done_games) if done_games else 0
+                if progress:
+                    progress(done_games, total_games, job, cached, eta)
+            return None if cancel.is_set() else stats
+        finally:
+            # On cancel, error or Ctrl+C alike: start nothing more and end the Forge processes still running.
+            ending.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+            with _LAUNCH_LOCK:
+                for proc in live:
+                    if proc.poll() is None:
+                        # shortcut: kill() ends only the process we started; a forge.sh/forge.cmd wrapper's
+                        # child Java may survive it. Use a process-tree kill if that shows up.
+                        proc.kill()
 
 
 def cmd_sim(args):
@@ -526,61 +665,18 @@ def cmd_sim(args):
     if not plan_path.exists():
         raise SimError(f"No {plan_path}; run build (or import) first.")
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
-    deck_dir, log_dir = out_dir / "decks", out_dir / "logs"
-    log_dir.mkdir(exist_ok=True)
-    base_cmd, cwd = forge_command(args.forge, args.java_mem)
 
-    # Each matchup is split into batches; seat order alternates so neither deck
-    # always sits in the same seat.
-    jobs = []
-    for i, me in enumerate(plan["mine"]):
-        for j, opp in enumerate(plan["theirs"]):
-            remaining, k = args.games, 0
-            while remaining > 0:
-                n = min(args.batch, remaining)
-                me_first = k % 2 == 0
-                jobs.append({
-                    "i": i, "j": j, "games": n, "me_seat": 1 if me_first else 2,
-                    "first": me["file"] if me_first else opp["file"],
-                    "second": opp["file"] if me_first else me["file"],
-                    "log": log_dir / f"m{i + 1}_o{j + 1}_b{k + 1:03d}.log",
-                })
-                remaining -= n
-                k += 1
+    def show(done_games, total_games, job, cached, eta):
+        note = " (from earlier run)" if cached else ""
+        print(f"  {done_games}/{total_games} games done{note}, about {eta / 60:.0f} min left")
 
-    # One small batch first, so a broken setup fails fast instead of after hours.
-    print("Checking that Forge runs and can load the decks...")
-    probe = dict(jobs[0], games=1, log=log_dir / "probe.log")
-    _, wins, draws, secs, _ = run_batch(probe, base_cmd, cwd, deck_dir, argparse.Namespace(**{**vars(args), "fresh": True}))
-    if sum(wins.values()) + draws == 0:
-        tail = probe["log"].read_text(encoding="utf-8", errors="replace")[-2500:]
-        raise SimError("Forge did not report a game result. End of its output:\n\n" + tail +
-                       "\n\nCheck the Forge path, that Java 17+ is installed, and that every card in the "
-                       "decks exists in your Forge version.")
-    print(f"  OK - one game (plus Forge start-up) took {secs:.0f}s.")
-
-    total_games = sum(j["games"] for j in jobs)
-    print(f"Running {total_games} games in {len(jobs)} batches with {args.workers} worker(s). "
-          f"Logs go to {log_dir}. Stop with Ctrl+C; re-running resumes from finished batches.")
-
-    stats = {}
-    done_games, started = 0, time.time()
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        futures = [pool.submit(run_batch, job, base_cmd, cwd, deck_dir, args) for job in jobs]
-        for fut in as_completed(futures):
-            job, wins, draws, secs, cached = fut.result()
-            s = stats.setdefault((job["i"], job["j"]), {"me": 0, "opp": 0, "draws": 0, "missing": 0})
-            me_seat = job["me_seat"]
-            s["me"] += wins[me_seat]
-            s["opp"] += wins[3 - me_seat]
-            s["draws"] += draws
-            s["missing"] += max(0, job["games"] - wins[1] - wins[2] - draws)
-            done_games += job["games"]
-            elapsed = time.time() - started
-            eta = elapsed / done_games * (total_games - done_games) if done_games else 0
-            note = " (from earlier run)" if cached else ""
-            print(f"  {done_games}/{total_games} games done{note}, about {eta / 60:.0f} min left")
-
+    pairs = [(i, j) for i in range(len(plan["mine"])) for j in range(len(plan["theirs"]))]
+    try:
+        stats = run_sim(plan, pairs, args, show)
+    except KeyboardInterrupt:
+        # run_sim has already stopped its workers and ended the Forge processes it started.
+        print("Stopped. Finished batches are kept; run sim again to resume.", file=sys.stderr)
+        sys.exit(130)
     report(plan, stats, out_dir)
 
 

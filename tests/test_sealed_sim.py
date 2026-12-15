@@ -1,9 +1,15 @@
 """Characterization tests: they pin how sealed_sim.py behaves today, before any refactor."""
+import _thread
 import argparse
+import io
+import itertools
 import json
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -19,7 +25,8 @@ def setUpModule():
     def refuse(*args, **kwargs):
         raise AssertionError("tests must stub network and Forge calls")
     _patches.extend([mock.patch.object(sealed_sim, "http_json", refuse),
-                     mock.patch.object(sealed_sim.subprocess, "run", refuse)])
+                     mock.patch.object(sealed_sim.subprocess, "run", refuse),
+                     mock.patch.object(sealed_sim.subprocess, "Popen", refuse)])
     for p in _patches:
         p.start()
 
@@ -252,6 +259,88 @@ def game_results(n):
     return "".join(win(g) for g in range(1, n + 1))
 
 
+def forge_games(cmd):
+    """The number of games a Forge command asks for (its -n value)."""
+    return int(cmd[cmd.index("-n") + 1])
+
+
+class FakeForge:
+    """Stands in for subprocess.Popen. script(proc) returns Forge's stdout, or (stdout, stderr).
+
+    A script plays a Forge still running by raising TimeoutExpired; proc.timeouts[-1] is the wait asked for.
+    """
+
+    def __init__(self, cmd, script, **kwargs):
+        self.cmd, self.script, self.kwargs = cmd, script, kwargs
+        self.timeouts, self.killed, self.returncode = [], threading.Event(), None
+
+    def communicate(self, timeout=None):
+        self.timeouts.append(timeout)
+        if len(self.timeouts) > 50:
+            raise AssertionError("Forge was never ended")  # fail rather than spin forever
+        output = self.script(self)
+        if self.returncode is None:
+            self.returncode = 0
+        return output if isinstance(output, tuple) else (output, "")
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+    def kill(self):
+        self.killed.set()
+        if self.returncode is None:
+            self.returncode = -9
+
+
+def runs_until_killed(proc, output=""):
+    """Play a Forge still running: each wait times out until kill(), which closes its pipes."""
+    if not proc.killed.wait(proc.timeouts[-1]):
+        raise subprocess.TimeoutExpired(proc.cmd, proc.timeouts[-1])
+    return output
+
+
+def pipes_held(proc):
+    """Play a Forge whose pipes stay open even after kill(), as when a wrapper's Java outlives it.
+
+    Like POSIX, each TimeoutExpired carries the raw bytes read so far.
+    """
+    timeout = proc.timeouts[-1]
+    if timeout is None:
+        raise AssertionError("communicate() without a timeout would hang here")
+    time.sleep(min(timeout, 0.05))
+    raise subprocess.TimeoutExpired(proc.cmd, timeout, output=b"Forge starting\n",
+                                    stderr=b"Exception in thread main\n")
+
+
+def jumping_clock():
+    """Patch sealed_sim's monotonic clock so each reading is 1000 s later: a batch's deadline passes at once."""
+    clock = itertools.count(0, 1000)
+    return mock.patch.object(sealed_sim, "time", types.SimpleNamespace(time=time.time, monotonic=lambda: next(clock)))
+
+
+def assert_wait_budgets(test, proc):
+    """Forge was killed; each wait before that took _POLL_SECS, the drain after it _DRAIN_SECS."""
+    test.assertTrue(proc.killed.is_set())
+    test.assertEqual(proc.timeouts, [sealed_sim._POLL_SECS] * (len(proc.timeouts) - 1) + [sealed_sim._DRAIN_SECS])
+
+
+def first_deck(cmd):
+    """The deck a Forge command seats first (after -d)."""
+    return cmd[cmd.index("-d") + 1]
+
+
+def fake_forge(script, launches):
+    """Patch subprocess.Popen with FakeForge; each process started is appended to launches."""
+    def popen(cmd, **kwargs):
+        proc = FakeForge(cmd, script, **kwargs)
+        launches.append(proc)
+        return proc
+    return mock.patch.object(sealed_sim.subprocess, "Popen", popen)
+
+
 class RunBatchResumeTest(TempDirTest):
     """Re-running sim reuses a batch log only if it matches this batch and has every game."""
     GAMES = 4
@@ -265,17 +354,14 @@ class RunBatchResumeTest(TempDirTest):
         self.job = {"i": 0, "j": 0, "games": self.GAMES, "me_seat": 1,
                     "first": "me1.dck", "second": "opp1.dck", "log": self.dir / "m1_o1_b001.log"}
 
-    def run_batch(self, results=GAMES, game_timeout=None, fresh=False):
-        """Run the batch against a fake Forge that reports `results` games; return its calls."""
-        calls = []
-
-        def fake_forge(cmd, **kwargs):
-            calls.append(cmd)
-            return subprocess.CompletedProcess(cmd, 0, stdout=game_results(results), stderr="")
+    def run_batch(self, results=GAMES, game_timeout=None, fresh=False, script=None):
+        """Run the batch against a fake Forge that reports `results` games; return its commands."""
+        self.launches, self.live = [], []
         args = argparse.Namespace(fresh=fresh, format="constructed", game_timeout=game_timeout)
-        with mock.patch.object(sealed_sim.subprocess, "run", fake_forge):
-            self.result = sealed_sim.run_batch(self.job, ["forge"], self.dir, self.decks, args)
-        return calls
+        with fake_forge(script or (lambda proc: game_results(results)), self.launches):
+            self.result = sealed_sim.run_batch(self.job, ["forge"], self.dir, self.decks, args,
+                                               lambda: False, self.live)
+        return [proc.cmd for proc in self.launches]
 
     def rewrite_results(self, results):
         """Keep the log's fingerprint and command lines; replace Forge's output with `results`."""
@@ -285,6 +371,7 @@ class RunBatchResumeTest(TempDirTest):
 
     def test_matching_complete_log_is_reused(self):
         self.assertEqual(len(self.run_batch()), 1)
+        self.assertEqual(self.live, [], "a finished Forge process stayed in live")
         first, command = self.job["log"].read_text(encoding="utf-8").splitlines()[:2]
         self.assertRegex(first, r"^fingerprint: [0-9a-f]{64}$")
         self.assertTrue(command.startswith("forge sim -D "), command)
@@ -354,6 +441,242 @@ class RunBatchResumeTest(TempDirTest):
         (self.decks / "opp1.dck").unlink()
         (self.decks / "opp1.dck").mkdir()
         self.assertEqual(len(self.run_batch()), 1)
+
+    def test_forge_is_launched_with_list_args_no_shell_and_ended_at_the_batch_deadline(self):
+        def script(proc):
+            if not proc.killed.is_set():
+                raise subprocess.TimeoutExpired(proc.cmd, proc.timeouts[-1])  # still running
+            return ""
+        for game_timeout, deadline in ((None, self.GAMES * 300 + 600), (60, self.GAMES * 60 + 600)):
+            for wall_jump in (10 ** 6, -10 ** 6):  # the wall clock leaps; only the monotonic clock may count
+                with self.subTest(game_timeout=game_timeout, wall_jump=wall_jump):
+                    readings = iter([0, deadline - 1, deadline + 1])
+                    clock = types.SimpleNamespace(time=itertools.count(0, wall_jump).__next__,
+                                                  monotonic=lambda: next(readings, deadline + 1))
+                    with mock.patch.object(sealed_sim, "time", clock):
+                        self.run_batch(game_timeout=game_timeout, fresh=True, script=script)
+                    proc = self.launches[0]
+                    self.assertIsInstance(proc.cmd, list)
+                    self.assertEqual(proc.kwargs, {"cwd": self.dir, "stdout": subprocess.PIPE,
+                                                   "stderr": subprocess.PIPE, "text": True, "errors": "replace"})
+                    # Still running a second before the deadline, killed a second after: two waits, then the drain.
+                    assert_wait_budgets(self, proc)
+                    self.assertEqual(len(proc.timeouts), 3, proc.timeouts)
+
+    def test_timed_out_batch_is_killed_and_logged_with_its_output(self):
+        def script(proc):
+            if not proc.killed.is_set():
+                raise subprocess.TimeoutExpired(proc.cmd, proc.timeouts[-1])  # still running
+            return win(1), "java.lang.OutOfMemoryError\n"
+        with jumping_clock():
+            self.run_batch(script=script)
+        self.assertTrue(self.launches[0].killed.is_set())
+        self.assertTrue(self.job["log"].read_text(encoding="utf-8").endswith(
+            win(1) + "\n--- stderr ---\njava.lang.OutOfMemoryError\n\n--- batch timed out ---"))
+        _, wins, draws, _, cached = self.result
+        self.assertEqual((wins, draws, cached), ({1: 1, 2: 0}, 0, False))
+        self.assertEqual(self.live, [])
+
+    def test_batch_past_its_deadline_is_ended_even_if_its_pipes_stay_open(self):
+        with jumping_clock():
+            self.run_batch(script=pipes_held)
+        assert_wait_budgets(self, self.launches[0])
+        # What the drain read before it gave up, stderr included, is kept.
+        self.assertTrue(self.job["log"].read_text(encoding="utf-8").endswith(
+            "Forge starting\n\n--- stderr ---\nException in thread main\n\n--- batch timed out ---"))
+        self.assertEqual(self.live, [])
+
+
+class RunSimTest(TempDirTest):
+    """run_sim plays the chosen pairs: one test game per pair first, then the batches."""
+
+    def setUp(self):
+        super().setUp()
+        (self.dir / "decks").mkdir()
+        for name in ("me1.dck", "me2.dck", "opp1.dck", "opp2.dck"):
+            (self.dir / "decks" / name).write_text(f"[metadata]\nName={name}\n[Main]\n40 Forest\n", encoding="utf-8")
+        self.write("forge.jar", "")
+        self.plan = {"mine": [{"label": "Me1 RG", "file": "me1.dck"}, {"label": "Me2 UB", "file": "me2.dck"}],
+                     "theirs": [{"label": "Opp1 WU", "file": "opp1.dck"}, {"label": "Opp2 BR", "file": "opp2.dck"}]}
+        self.args = argparse.Namespace(out=str(self.dir), forge=str(self.dir / "forge.jar"), java_mem="2g",
+                                       games=4, batch=2, workers=2, format="constructed", game_timeout=300,
+                                       fresh=False)
+        self.launches, self.progress = [], []
+
+    def run_sim(self, pairs, script=None, cancel=None):
+        script = script or (lambda proc: game_results(forge_games(proc.cmd)))
+        with fake_forge(script, self.launches), mock.patch("sys.stdout", new_callable=io.StringIO):
+            return sealed_sim.run_sim(self.plan, pairs, self.args, lambda *call: self.progress.append(call), cancel)
+
+    def logs(self):
+        return sorted(p.name for p in (self.dir / "logs").iterdir())
+
+    def test_cancel_before_the_start_runs_nothing(self):
+        cancel = threading.Event()
+        cancel.set()
+        self.assertIsNone(self.run_sim([(0, 0), (1, 1)], cancel=cancel))
+        self.assertEqual((self.launches, self.progress, self.logs()), ([], [], []))
+
+    def test_cancel_mid_run_starts_no_new_batch_and_ends_the_running_ones(self):
+        self.args.games = 6  # three batches of 2 for the two workers
+        cancel, lock, running = threading.Event(), threading.Lock(), []
+
+        def script(proc):
+            if forge_games(proc.cmd) == 1:
+                return win(1)  # the test game passes
+            with lock:
+                if proc not in running:
+                    running.append(proc)
+                    if len(running) == 2:
+                        cancel.set()  # Cancel pressed while both workers run a batch
+            # Even complete-looking output from a killed batch must not be kept.
+            return runs_until_killed(proc, game_results(2))
+        self.assertIsNone(self.run_sim([(0, 0)], script, cancel))
+        self.assertEqual(len(self.launches), 3, "a batch started after cancel")
+        self.assertTrue(all(proc.killed.is_set() for proc in running), "a running Forge was not ended")
+        self.assertEqual(self.progress, [])
+        self.assertEqual(self.logs(), ["probe_m1_o1.log"])
+
+    def test_cancel_ends_a_batch_whose_pipes_stay_open_promptly(self):
+        self.args.workers = 1
+        cancel = threading.Event()
+
+        def script(proc):
+            if forge_games(proc.cmd) == 1:
+                return win(1)
+            cancel.set()  # Cancel pressed while the batch runs
+            return pipes_held(proc)
+        started = time.monotonic()
+        self.assertIsNone(self.run_sim([(0, 0)], script, cancel))
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual([forge_games(p.cmd) for p in self.launches], [1, 2], "a batch started after cancel")
+        assert_wait_budgets(self, self.launches[1])
+        self.assertEqual(self.logs(), ["probe_m1_o1.log"])
+
+    def test_a_test_game_error_only_on_stderr_reaches_the_message(self):
+        def script(proc):
+            if not proc.killed.is_set():
+                raise subprocess.TimeoutExpired(proc.cmd, proc.timeouts[-1])  # hangs until its deadline
+            return "", "java.lang.RuntimeException: Card Glorpbat not found\n"
+        with jumping_clock(), self.assertRaises(sealed_sim.SimError) as cm:
+            self.run_sim([(0, 0)], script)
+        self.assertIn("Card Glorpbat not found", str(cm.exception))
+
+    def test_a_failed_test_game_ends_the_test_game_still_running(self):
+        slow_started = threading.Event()
+
+        def script(proc):
+            if "opp1.dck" in proc.cmd:
+                slow_started.set()
+                return runs_until_killed(proc, win(1))
+            slow_started.wait(5)
+            return "java.lang.RuntimeException: Card Glorpbat not found\n"
+        with self.assertRaises(sealed_sim.SimError):
+            self.run_sim([(0, 0), (0, 1)], script)
+        self.assertEqual([forge_games(p.cmd) for p in self.launches], [1, 1], "a full batch started")
+        slow = [p for p in self.launches if "opp1.dck" in p.cmd]
+        self.assertTrue(slow[0].killed.is_set(), "the other test game's Forge was not ended")
+
+    def test_ctrl_c_mid_run_exits_130_and_a_rerun_plays_only_the_unfinished_batch(self):
+        self.write("plan.json", json.dumps({"mine": self.plan["mine"][:1], "theirs": self.plan["theirs"][:1]}))
+        first_log = self.dir / "logs" / "m1_o1_b001.log"
+
+        def script(proc):
+            if forge_games(proc.cmd) == 1 or first_deck(proc.cmd) == "me1.dck":
+                return game_results(forge_games(proc.cmd))  # the test game and batch 1 finish
+            if len(proc.timeouts) == 1:  # batch 2 is running: Ctrl+C once batch 1's log is written
+                for _ in range(500):
+                    if first_log.exists():
+                        break
+                    time.sleep(0.01)
+                _thread.interrupt_main()
+            return runs_until_killed(proc, game_results(2))
+        with fake_forge(script, self.launches), mock.patch("sys.stdout", new_callable=io.StringIO), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err, self.assertRaises(SystemExit) as cm:
+            sealed_sim.cmd_sim(self.args)
+        self.assertEqual(cm.exception.code, 130)
+        self.assertEqual(err.getvalue(), "Stopped. Finished batches are kept; run sim again to resume.\n")
+        batch2 = [p for p in self.launches if forge_games(p.cmd) == 2 and first_deck(p.cmd) == "opp1.dck"]
+        self.assertTrue(batch2[0].killed.is_set(), "the running Forge was not ended")
+        self.assertEqual(self.logs(), ["m1_o1_b001.log", "probe_m1_o1.log"])
+        self.assertFalse((self.dir / "results.txt").exists())
+
+        # Running sim again reuses batch 1's log and plays only batch 2 (after the test game).
+        self.launches.clear()
+        with fake_forge(lambda proc: game_results(forge_games(proc.cmd)), self.launches), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            sealed_sim.cmd_sim(self.args)
+        self.assertEqual([(forge_games(p.cmd), first_deck(p.cmd)) for p in self.launches],
+                         [(1, "me1.dck"), (2, "opp1.dck")])
+        self.assertIn("(from earlier run)", out.getvalue())
+        self.assertTrue((self.dir / "results.txt").exists())
+
+    def test_progress_is_reported_for_every_batch(self):
+        pairs = [(0, 0), (1, 0)]
+        logs = ("m1_o1_b001.log", "m1_o1_b002.log", "m2_o1_b001.log", "m2_o1_b002.log")
+        for cached in (False, True):  # the second run reuses every batch log
+            with self.subTest(cached=cached):
+                self.progress.clear()
+                stats = self.run_sim(pairs)
+                self.assertEqual(sorted(done for done, *_ in self.progress), [2, 4, 6, 8])
+                self.assertEqual({(total, job["log"].name, was_cached)
+                                  for _, total, job, was_cached, _ in self.progress},
+                                 {(8, name, cached) for name in logs})
+                # The fake Forge always lets seat 1 win, and seats alternate between batches.
+                self.assertEqual(stats, {pair: {"me": 2, "opp": 2, "draws": 0, "missing": 0} for pair in pairs})
+        self.assertEqual([forge_games(p.cmd) for p in self.launches].count(1), 4, "one test game per pair per run")
+        self.assertEqual(self.logs(), sorted(logs + ("probe_m1_o1.log", "probe_m2_o1.log")))
+
+    def test_a_failed_test_game_on_the_second_pair_stops_the_run(self):
+        self.args.workers = 1
+
+        def script(proc):
+            if "opp2.dck" in proc.cmd:
+                return "java.lang.RuntimeException: Card Glorpbat not found\n"
+            return game_results(forge_games(proc.cmd))
+        with self.assertRaises(sealed_sim.SimError) as cm:
+            self.run_sim([(0, 0), (0, 1)], script)
+        message = str(cm.exception)
+        self.assertTrue(message.startswith("Test game Me1 RG vs Opp2 BR: Forge did not report a game result. "
+                                           "End of its output:\n\n"), message)
+        self.assertIn("Card Glorpbat not found", message)
+        self.assertTrue(message.endswith("every card in the decks exists in your Forge version."), message)
+        self.assertEqual([forge_games(p.cmd) for p in self.launches], [1, 1], "a full batch started")
+        self.assertEqual(self.logs(), ["probe_m1_o1.log", "probe_m1_o2.log"])
+
+
+class CmdSimTest(TempDirTest):
+    def setUp(self):
+        super().setUp()
+        self.plan = {"mine": [{"label": "Me1", "file": "me1.dck"}, {"label": "Me2", "file": "me2.dck"}],
+                     "theirs": [{"label": "Opp1", "file": "opp1.dck"}, {"label": "Opp2", "file": "opp2.dck"}]}
+        self.write("plan.json", json.dumps(self.plan))
+        self.args = argparse.Namespace(out=str(self.dir))
+
+    def test_runs_every_pair_prints_progress_and_reports(self):
+        def fake_run_sim(plan, pairs, args, progress=None, cancel=None):
+            self.pairs = pairs
+            progress(2, 8, {}, True, 90)
+            return {"stats": 1}
+        with mock.patch.object(sealed_sim, "run_sim", fake_run_sim), \
+                mock.patch.object(sealed_sim, "report") as report, \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            sealed_sim.cmd_sim(self.args)
+        self.assertEqual(self.pairs, [(0, 0), (0, 1), (1, 0), (1, 1)])
+        self.assertEqual(out.getvalue(), "  2/8 games done (from earlier run), about 2 min left\n")
+        report.assert_called_once_with(self.plan, {"stats": 1}, self.dir)
+
+    def test_ctrl_c_prints_stopped_and_exits_130_without_a_report(self):
+        def interrupted(*args, **kwargs):
+            raise KeyboardInterrupt
+        with mock.patch.object(sealed_sim, "run_sim", interrupted), \
+                mock.patch.object(sealed_sim, "report") as report, \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err, \
+                self.assertRaises(SystemExit) as cm:
+            sealed_sim.cmd_sim(self.args)
+        self.assertEqual(cm.exception.code, 130)
+        self.assertEqual(err.getvalue(), "Stopped. Finished batches are kept; run sim again to resume.\n")
+        report.assert_not_called()
 
 
 class WilsonTest(unittest.TestCase):
