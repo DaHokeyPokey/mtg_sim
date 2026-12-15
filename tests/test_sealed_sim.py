@@ -1301,20 +1301,27 @@ class RunSimTest(TempDirTest):
                 return win(1)
             proc.kill_denied = True
             return pipes_held(proc)
-        started = time.monotonic()
-        with jumping_clock(), mock.patch("sys.stderr", new_callable=io.StringIO) as err, \
-                self.assertRaises(sealed_sim.SimError) as cm:
-            self.run_sim([(0, 0)], script, taskkill=ends_tree)
-        self.assertLess(time.monotonic() - started, 2)
-        self.assertEqual([forge_games(p.cmd) for p in self.launches], [1, 2], "a batch started beside the stuck Forge")
-        stuck = self.launches[1]
-        self.assertIn(f"Forge (process {stuck.pid})", str(cm.exception))
-        self.assertIn("run sim again to resume", str(cm.exception))
-        # kill_tree names it once on stderr; the error says why the run stopped and how to resume.
-        self.assertEqual(err.getvalue(), f"Couldn't stop Forge (process {stuck.pid}); end it yourself.\n")
-        self.assertFalse(stuck.hung)
-        self.assertEqual(stuck.timeouts[-1], sealed_sim._DRAIN_SECS)
-        self.assertEqual(self.logs(), ["probe_m1_o1.log"])
+        # The error names the command that resumes: goldfish's own, else sim (re-running all would rebuild).
+        for command, resume in ((None, "sim"), ("sim", "sim"), ("all", "sim"), ("goldfish", "goldfish")):
+            with self.subTest(command=command):
+                self.launches.clear()
+                if command:
+                    self.args.command = command
+                started = time.monotonic()
+                with jumping_clock(), mock.patch("sys.stderr", new_callable=io.StringIO) as err, \
+                        self.assertRaises(sealed_sim.SimError) as cm:
+                    self.run_sim([(0, 0)], script, taskkill=ends_tree)
+                self.assertLess(time.monotonic() - started, 2)
+                self.assertEqual([forge_games(p.cmd) for p in self.launches], [1, 2],
+                                 "a batch started beside the stuck Forge")
+                stuck = self.launches[1]
+                self.assertIn(f"Forge (process {stuck.pid})", str(cm.exception))
+                self.assertIn(f"run {resume} again to resume", str(cm.exception))
+                # kill_tree names it once on stderr; the error says why the run stopped and how to resume.
+                self.assertEqual(err.getvalue(), f"Couldn't stop Forge (process {stuck.pid}); end it yourself.\n")
+                self.assertFalse(stuck.hung)
+                self.assertEqual(stuck.timeouts[-1], sealed_sim._DRAIN_SECS)
+                self.assertEqual(self.logs(), ["probe_m1_o1.log"])
 
     def test_a_test_game_error_only_on_stderr_reaches_the_message(self):
         def script(proc):
@@ -1546,16 +1553,27 @@ class GoldfishTest(TempDirTest):
         # (turn 6), then on the draw (turns 6, 5, 6, 5).
         text = (self.dir / "goldfish.txt").read_text(encoding="utf-8")
         self.assertIn(text, out.getvalue())
+        # The number is Forge's round (Game Outcome: Turn N), not a count of my deck's own turns.
+        self.assertEqual(text.splitlines()[1], "GOLDFISH: the Forge round in which your deck beat 40 Plains that "
+                                               "do nothing (round N is usually your deck's Nth turn)")
         self.assertEqual(text.splitlines()[3:12], [
             "Me1 RG",
-            "  on the play: 1 games, 1 won, 0 not won  |  median turn 6, middle half 6-6  |  wins by turn 6:1",
-            "  on the draw: 9 games, 9 won, 0 not won  |  median turn 6, middle half 5-6  |  wins by turn 5:3 6:6",
+            "  on the play: 1 games, 1 won, 0 not won  |  median round 6, middle half 6-6  |  wins by round 6:1",
+            "  on the draw: 9 games, 9 won, 0 not won  |  median round 6, middle half 5-6  |  wins by round 5:3 6:6",
             "",
             "Me2 UB",
-            "  on the play: 1 games, 1 won, 0 not won  |  median turn 6, middle half 6-6  |  wins by turn 6:1",
-            "  on the draw: 7 games, 5 won, 2 not won  |  median turn 6, middle half 5-6  |  wins by turn 5:2 6:2 7:1",
+            "  on the play: 1 games, 1 won, 0 not won  |  median round 6, middle half 6-6  |  wins by round 6:1",
+            "  on the draw: 7 games, 5 won, 2 not won  |  median round 6, middle half 5-6  "
+            "|  wins by round 5:2 6:2 7:1",
             "  on neither side: 1 games with no logged first player, 1 games with no result",
             "",
+        ])
+        # The goldfish doesn't always lose (Me2 lost and drew), so the footer doesn't claim it does.
+        self.assertEqual(text.splitlines()[12:], [
+            "Not won = lost (e.g. ran out of cards) or drawn. Middle half = the middle 50% of the winning rounds.",
+            "A deck that wins consistently is usually on the draw after game 1, because Forge has the previous "
+            "game's loser play first. --batch 1 starts a new match for each game: that reduces the skew but "
+            "doesn't force an even split, and each game then waits about 15 s for Forge to start.",
         ])
         self.assertEqual(read_csv(self.dir / "goldfish.csv"), [
             GOLDFISH_COLUMNS,
@@ -1602,9 +1620,29 @@ class GoldfishReportTest(TempDirTest):
             ["Me3", "on_draw", "0", "0", "0", "", "", "", ""],
         ])
         text = (self.dir / "goldfish.txt").read_text(encoding="utf-8").splitlines()
-        self.assertIn("  on the play: 4 games, 4 won, 0 not won  |  median turn 5.5, middle half 4.75-6.5  "
-                      "|  wins by turn 4:1 5:1 6:1 8:1", text)
+        self.assertIn("  on the play: 4 games, 4 won, 0 not won  |  median round 5.5, middle half 4.75-6.5  "
+                      "|  wins by round 4:1 5:1 6:1 8:1", text)
         self.assertIn("  on the draw: 2 games, 0 won, 2 not won", text)
+
+    def test_a_win_with_no_logged_round_counts_as_a_win_and_is_noted(self):
+        # A logged opener and winner but no Game Outcome line: parse_games gives rounds=None.
+        plan = {"mine": [{"label": "Me1"}, {"label": "Me2"}]}
+        stats = {(0, 0): {"missing": 0, "tally": {("on_draw", True, None): 1, ("on_draw", True, 5): 1}},
+                 (1, 0): {"missing": 0, "tally": {("on_play", True, None): 2}}}
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            sealed_sim.goldfish_report(plan, stats, self.dir)
+        # The CSV keeps its columns: turn_counts can sum to less than wins.
+        self.assertEqual(read_csv(self.dir / "goldfish.csv"), [
+            GOLDFISH_COLUMNS,
+            ["Me1", "on_play", "0", "0", "0", "", "", "", ""],
+            ["Me1", "on_draw", "2", "2", "0", "5", "5", "5", "5:1"],
+            ["Me2", "on_play", "2", "2", "0", "", "", "", ""],
+            ["Me2", "on_draw", "0", "0", "0", "", "", "", ""],
+        ])
+        text = (self.dir / "goldfish.txt").read_text(encoding="utf-8").splitlines()
+        self.assertIn("  on the draw: 2 games, 2 won, 0 not won  |  median round 5, middle half 5-5  "
+                      "|  wins by round 5:1  |  1 win with no logged round", text)
+        self.assertIn("  on the play: 2 games, 2 won, 0 not won  |  2 wins with no logged round", text)
 
 
 class WilsonTest(unittest.TestCase):

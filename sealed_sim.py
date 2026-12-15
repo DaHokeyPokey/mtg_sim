@@ -728,8 +728,10 @@ def run_batch(job, base_cmd, cwd, deck_dir, args, stopped, live, halt):
     if killed and proc.poll() is None:
         # Still running: halt before this worker can start another batch beside it.
         halt()
+        # Re-running all would rebuild the decks, so it resumes with sim too.
+        resume = "goldfish" if getattr(args, "command", "sim") == "goldfish" else "sim"
         raise SimError(f"Forge (process {proc.pid}) ran past its batch time limit and couldn't be stopped, "
-                       "so the run has stopped. Once that process has ended, run sim again to resume; "
+                       f"so the run has stopped. Once that process has ended, run {resume} again to resume; "
                        "finished batches are kept.")
     # Forge's full output runs to tens of KB a game: keep only each game's lines.
     kept = "".join(line for line in (stdout or "").splitlines(keepends=True) if KEEP_RE.search(line))
@@ -971,14 +973,16 @@ def cmd_goldfish(args):
 
 
 def goldfish_report(plan, stats, out_dir):
-    """Turns each of my decks took to win against the goldfish (stats[(i, 0)]), on the play and on the draw.
+    """The Forge round in which each of my decks beat the goldfish (stats[(i, 0)]), on the play and on the draw.
 
-    A turn is the game's round, i.e. my deck's own turn count. The spread is the quartiles from
-    statistics.quantiles(method="inclusive"); a single win gives that turn for all three.
+    The round is Forge's `Game Outcome: Turn N`, usually but not always my deck's own turn count (the goldfish
+    on the play can lose during its turn N before my deck's). The spread is the quartiles from
+    statistics.quantiles(method="inclusive"); a single win gives that round for all three. Wins with no logged
+    round count as wins but not in the rounds.
     """
     rows = []
-    lines = ["", "GOLDFISH: turns your deck took to win against 40 Plains that do nothing "
-             "(a turn is one of your deck's own turns)", ""]
+    lines = ["", "GOLDFISH: the Forge round in which your deck beat 40 Plains that do nothing "
+             "(round N is usually your deck's Nth turn)", ""]
     for i, me in enumerate(plan["mine"]):
         s = stats.get((i, 0), {})
         tally = s.get("tally", {})
@@ -991,7 +995,7 @@ def goldfish_report(plan, stats, out_dir):
                     games += n
                     if won:
                         wins += n
-                        if turn is not None:  # a win always logs its turn; don't crash on a log that didn't
+                        if turn is not None:
                             by_turn[turn] += n
             q1 = median = q3 = counts = ""
             line = f"  {name}: {games} games, {wins} won, {games - wins} not won"
@@ -999,7 +1003,9 @@ def goldfish_report(plan, stats, out_dir):
                 q1, median, q3 = (f"{x:g}" for x in statistics.quantiles(sorted(by_turn.elements()), n=4,
                                                                           method="inclusive"))
                 counts = " ".join(f"{turn}:{by_turn[turn]}" for turn in sorted(by_turn))
-                line += f"  |  median turn {median}, middle half {q1}-{q3}  |  wins by turn {counts}"
+                line += f"  |  median round {median}, middle half {q1}-{q3}  |  wins by round {counts}"
+            if untimed := wins - by_turn.total():
+                line += f"  |  {untimed} win{'s' if untimed > 1 else ''} with no logged round"
             lines.append(line)
             rows.append({"my_deck": me["label"], "side": side, "games": games, "wins": wins,
                          "not_won": games - wins, "median_turns": median, "q1_turns": q1, "q3_turns": q3,
@@ -1012,10 +1018,10 @@ def goldfish_report(plan, stats, out_dir):
         if neither:
             lines.append("  on neither side: " + ", ".join(neither))
         lines.append("")
-    lines += ["Not won = lost (e.g. ran out of cards) or drawn. Middle half = the middle 50% of the winning turns.",
-              "With the default --batch your deck is on the draw in nearly every game: the goldfish loses every game, "
-              "so Forge has it play first in the next. --batch 1 gives about an even split, but each game then "
-              "waits about 15 s for Forge to start."]
+    lines += ["Not won = lost (e.g. ran out of cards) or drawn. Middle half = the middle 50% of the winning rounds.",
+              "A deck that wins consistently is usually on the draw after game 1, because Forge has the previous "
+              "game's loser play first. --batch 1 starts a new match for each game: that reduces the skew but "
+              "doesn't force an even split, and each game then waits about 15 s for Forge to start."]
     text = "\n".join(lines)
     print(text)
     (out_dir / "goldfish.txt").write_text(text, encoding="utf-8")
