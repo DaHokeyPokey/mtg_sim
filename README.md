@@ -4,7 +4,7 @@
 
 ## One-time setup
 
-1. **Python 3.9+.** The script uses only the standard library, so there's nothing to pip install.
+1. **Python 3.15+** (the latest stable release). The script uses only the standard library, so there's nothing to pip install.
 2. **Forge.** Download the latest release from https://github.com/Card-Forge/forge/releases and unzip it. Use a recent build so the Star Trek cards are included. Forge needs **Java 17 or newer**. Find the file named like `forge-gui-desktop-<version>-jar-with-dependencies.jar` in the Forge folder; that's what `--forge` points to.
 3. **Either** an API key from the Claude Console (set it as `ANTHROPIC_API_KEY`), **or** skip the Claude API and use `--manual` to paste a prompt into a Claude chat.
 
