@@ -29,6 +29,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import weakref
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
@@ -547,14 +548,23 @@ _POLL_SECS = 0.5
 # hold the pipes); also the most taskkill may take.
 _DRAIN_SECS = 10
 _WINDOWS = os.name == "nt"
+# Launches kill_tree has claimed, so only one thread ends each. Weak, so an ended launch can still be freed.
+_KILL_CLAIMED = weakref.WeakSet()
+_KILL_CLAIM_LOCK = threading.Lock()
 
 
 def kill_tree(proc):
     """End a Forge launch and every process it started, then the launch itself. Never raises.
 
     `java` can be a launcher that starts the real Java, and forge.cmd/forge.sh start Java too: killing
-    only proc would leave that Java running, holding Forge's output pipes.
+    only proc would leave that Java running, holding Forge's output pipes. Only the first call for a launch
+    acts; a later one (the run and a batch's worker both stopping it) returns at once. A launch the OS
+    won't end is named on stderr.
     """
+    with _KILL_CLAIM_LOCK:
+        if proc in _KILL_CLAIMED:
+            return
+        _KILL_CLAIMED.add(proc)
     if _WINDOWS:
         # An absolute path, so no taskkill.exe in the current folder or on PATH runs in its place.
         taskkill = os.environ.get("SystemRoot", r"C:\Windows") + r"\System32\taskkill.exe"
@@ -562,13 +572,21 @@ def kill_tree(proc):
             subprocess.run([taskkill, "/F", "/T", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=_DRAIN_SECS)
         except (OSError, subprocess.TimeoutExpired):
-            pass  # proc.kill() below still ends the launch itself
-    else:
+            pass  # taskkill missing or stuck: proc.kill() below still tries the launch itself
+    else:  # even if proc exited: the group outlives its leader while any member (a wrapper's Java) is alive
         try:
             os.killpg(proc.pid, signal.SIGKILL)  # Forge runs in its own session, so its group is its tree
-        except (ProcessLookupError, PermissionError):
+        except ProcessLookupError:
             pass  # already gone
-    proc.kill()
+        except PermissionError:
+            pass  # denied: proc.kill() below still tries the launch itself
+    try:
+        proc.kill()
+    except OSError:  # denied, or it was already dying (taskkill doesn't wait for the end)
+        try:
+            proc.wait(timeout=_POLL_SECS)
+        except subprocess.TimeoutExpired:
+            print(f"Couldn't stop Forge (process {proc.pid}); end it yourself.", file=sys.stderr)
 
 
 def run_batch(job, base_cmd, cwd, deck_dir, args, stopped, live):
@@ -611,8 +629,8 @@ def run_batch(job, base_cmd, cwd, deck_dir, args, stopped, live):
                 break
     if killed:
         kill_tree(proc)
-        proc.wait()
         try:
+            # Bounded, as is its wait for Forge to exit: the OS may refuse to end it.
             stdout, stderr = proc.communicate(timeout=_DRAIN_SECS)
         except subprocess.TimeoutExpired as exc:
             # Something else still holds the pipes: keep what was read (raw bytes on POSIX, none on Windows).
