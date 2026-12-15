@@ -42,6 +42,10 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 
+class SimError(Exception):
+    """A user-readable error. main() turns it into an exit; other callers can show it."""
+
+
 # --------------------------------------------------------------------------- pools
 
 def load_pool(path):
@@ -75,7 +79,7 @@ def load_pool(path):
             else:
                 entries.append({"qty": 1, "name": line, "set": "", "number": "", "id": ""})
     if not entries:
-        sys.exit(f"No cards found in {path}")
+        raise SimError(f"No cards found in {path}")
     return entries
 
 
@@ -140,7 +144,7 @@ def fetch_card_data(entries, cache_path):
                              {"User-Agent": USER_AGENT, "Accept": "application/json",
                               "Content-Type": "application/json"})
         except urllib.error.HTTPError as err:
-            sys.exit(f"Scryfall error {err.code}: {err.read().decode(errors='replace')[:300]}")
+            raise SimError(f"Scryfall error {err.code}: {err.read().decode(errors='replace')[:300]}")
         for card in resp.get("data", []):
             s = slim_card(card)
             cache["by_id"][card["id"]] = s
@@ -271,15 +275,15 @@ def call_claude(messages, model, api_key, max_tokens=16000):
                 print(f"  API busy ({err.code}), retrying in {wait}s...")
                 time.sleep(wait)
                 continue
-            sys.exit(f"Claude API error {err.code}: {detail}")
-    sys.exit("Claude API kept failing; try again later.")
+            raise SimError(f"Claude API error {err.code}: {detail}")
+    raise SimError("Claude API kept failing; try again later.")
 
 
 def find_tool_use(response):
     for block in response.get("content", []):
         if block.get("type") == "tool_use" and block.get("name") == "submit_decks":
             return block
-    sys.exit("Claude's reply did not contain decks:\n" + json.dumps(response)[:1000])
+    raise SimError("Claude's reply did not contain decks:\n" + json.dumps(response)[:1000])
 
 
 # --------------------------------------------------------------------------- validation
@@ -398,7 +402,7 @@ def cmd_build(args):
 
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
-        sys.exit("Set the ANTHROPIC_API_KEY environment variable, or use --manual.")
+        raise SimError("Set the ANTHROPIC_API_KEY environment variable, or use --manual.")
     messages = [{"role": "user", "content": prompt}]
     print(f"Asking {args.model} to build the decks (this can take a minute or two)...")
     for round_no in range(3):
@@ -412,7 +416,7 @@ def cmd_build(args):
         if not problems:
             break
         if round_no == 2:
-            sys.exit("Claude's decks still had problems after two fixes:\n  " + "\n  ".join(problems))
+            raise SimError("Claude's decks still had problems after two fixes:\n  " + "\n  ".join(problems))
         print("  Fixing deck problems:\n    " + "\n    ".join(problems))
         messages += [
             {"role": "assistant", "content": resp["content"]},
@@ -432,10 +436,10 @@ def cmd_import(args):
     raw = Path(args.reply).read_text(encoding="utf-8")
     m = re.search(r"\{.*\}", raw, re.S)  # tolerate ```json fences and surrounding text
     if not m:
-        sys.exit("No JSON object found in the reply file.")
+        raise SimError("No JSON object found in the reply file.")
     result = json.loads(m.group(0))
     if not finish_decks(result, pools["mine"], pools["theirs"], out_dir):
-        sys.exit("Ask Claude to fix the problems above, then import again.")
+        raise SimError("Ask Claude to fix the problems above, then import again.")
 
 
 def wilson(wins, n, z=1.96):
@@ -451,7 +455,7 @@ def wilson(wins, n, z=1.96):
 def forge_command(forge_path, java_mem):
     p = Path(forge_path).expanduser().resolve()
     if not p.exists():
-        sys.exit(f"Forge not found at {p}")
+        raise SimError(f"Forge not found at {p}")
     if p.suffix.lower() == ".jar":
         return ["java", f"-Xmx{java_mem}", "-jar", str(p)], p.parent
     return [str(p)], p.parent
@@ -493,7 +497,7 @@ def cmd_sim(args):
     out_dir = Path(args.out)
     plan_path = out_dir / "plan.json"
     if not plan_path.exists():
-        sys.exit(f"No {plan_path}; run build (or import) first.")
+        raise SimError(f"No {plan_path}; run build (or import) first.")
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     deck_dir, log_dir = out_dir / "decks", out_dir / "logs"
     log_dir.mkdir(exist_ok=True)
@@ -523,9 +527,9 @@ def cmd_sim(args):
     _, wins, draws, secs, _ = run_batch(probe, base_cmd, cwd, deck_dir, argparse.Namespace(**{**vars(args), "fresh": True}))
     if sum(wins.values()) + draws == 0:
         tail = probe["log"].read_text(encoding="utf-8", errors="replace")[-2500:]
-        sys.exit("Forge did not report a game result. End of its output:\n\n" + tail +
-                 "\n\nCheck the Forge path, that Java 17+ is installed, and that every card in the "
-                 "decks exists in your Forge version.")
+        raise SimError("Forge did not report a game result. End of its output:\n\n" + tail +
+                       "\n\nCheck the Forge path, that Java 17+ is installed, and that every card in the "
+                       "decks exists in your Forge version.")
     print(f"  OK - one game (plus Forge start-up) took {secs:.0f}s.")
 
     total_games = sum(j["games"] for j in jobs)
@@ -625,17 +629,20 @@ def main():
             p.add_argument("--reply", required=True, help="file holding the JSON reply from Claude")
 
     args = ap.parse_args()
-    if args.command == "build":
-        cmd_build(args)
-    elif args.command == "import":
-        cmd_import(args)
-    elif args.command == "sim":
-        cmd_sim(args)
-    else:
-        if getattr(args, "manual", False):
-            sys.exit("'all' can't use --manual; run build --manual, then import, then sim.")
-        cmd_build(args)
-        cmd_sim(args)
+    try:
+        if args.command == "build":
+            cmd_build(args)
+        elif args.command == "import":
+            cmd_import(args)
+        elif args.command == "sim":
+            cmd_sim(args)
+        else:
+            if getattr(args, "manual", False):
+                sys.exit("'all' can't use --manual; run build --manual, then import, then sim.")
+            cmd_build(args)
+            cmd_sim(args)
+    except SimError as err:
+        sys.exit(str(err))
 
 
 if __name__ == "__main__":

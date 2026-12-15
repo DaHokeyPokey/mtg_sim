@@ -1,4 +1,5 @@
 """Characterization tests: they pin how sealed_sim.py behaves today, before any refactor."""
+import argparse
 import json
 import sys
 import tempfile
@@ -70,13 +71,51 @@ class LoadPoolTest(TempDirTest):
             {"qty": 1, "name": "Llanowar Elves", "set": "", "number": "", "id": ""},
         ])
 
-    def test_empty_file_exits_with_message(self):
+    def test_empty_file_raises_sim_error(self):
         for text in ("", "\n# only a comment\n"):
             with self.subTest(text=text):
                 path = self.write("empty.txt", text)
-                with self.assertRaises(SystemExit) as cm:
+                with self.assertRaises(sealed_sim.SimError) as cm:
                     sealed_sim.load_pool(path)
-                self.assertEqual(cm.exception.code, f"No cards found in {path}")
+                # GUI workers catch Exception, so SimError must not be a SystemExit.
+                self.assertIsInstance(cm.exception, Exception)
+                self.assertEqual(str(cm.exception), f"No cards found in {path}")
+
+
+class SimErrorTest(TempDirTest):
+    def test_cli_prints_message_and_exits_1_on_empty_pool(self):
+        path = self.write("empty.txt", "")
+        argv = ["sealed_sim.py", "build", "--mine", str(path), "--opp", str(path),
+                "--manual", "--out", str(self.dir / "run")]
+        with mock.patch.object(sys, "argv", argv), self.assertRaises(SystemExit) as cm:
+            sealed_sim.main()
+        # A string exit code is printed to stderr and exits with status 1.
+        self.assertEqual(cm.exception.code, f"No cards found in {path}")
+
+    def test_other_engine_errors_raise_sim_error(self):
+        self.write("pools.json", '{"mine": [], "theirs": []}')
+        reply = self.write("reply.txt", "no json here")
+        no_decks = self.write("no_decks.json", "{}")
+        cases = {
+            "forge_command": (lambda: sealed_sim.forge_command(self.dir / "missing.jar", "2g"),
+                              f"Forge not found at {(self.dir / 'missing.jar').resolve()}"),
+            "find_tool_use": (lambda: sealed_sim.find_tool_use({"content": [{"type": "text"}]}),
+                              "Claude's reply did not contain decks:\n" + json.dumps(
+                                  {"content": [{"type": "text"}]})),
+            "cmd_sim": (lambda: sealed_sim.cmd_sim(argparse.Namespace(out=str(self.dir))),
+                        f"No {self.dir / 'plan.json'}; run build (or import) first."),
+            "cmd_import": (lambda: sealed_sim.cmd_import(
+                argparse.Namespace(out=str(self.dir), reply=str(reply))),
+                           "No JSON object found in the reply file."),
+            "cmd_import_bad_decks": (lambda: sealed_sim.cmd_import(
+                argparse.Namespace(out=str(self.dir), reply=str(no_decks))),
+                                     "Ask Claude to fix the problems above, then import again."),
+        }
+        for name, (call, message) in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(sealed_sim.SimError) as cm:
+                    call()
+                self.assertEqual(str(cm.exception), message)
 
 
 class SlimCardTest(unittest.TestCase):
