@@ -361,6 +361,143 @@ class NetworkErrorTest(unittest.TestCase):
         self.assertEqual(self.sleeps, [10])
 
 
+class ChatCallTest(unittest.TestCase):
+    """Deck building sends the same request as before; a chat turn sends its own prompt and no tools."""
+    KEY = "sk-ant-dummy-chat-key"
+    HEADERS = {"x-api-key": KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"}
+
+    def setUp(self):
+        self.calls, self.errors, self.sleeps = [], [], []
+        self.out, self.err = io.StringIO(), io.StringIO()
+        self.reply = {"content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 1, "output_tokens": 1}}
+        for p in (mock.patch.object(sealed_sim, "http_json", self.fake_http_json),
+                  mock.patch.object(sealed_sim.time, "sleep", self.sleeps.append),
+                  mock.patch.object(sys, "stdout", self.out),
+                  mock.patch.object(sys, "stderr", self.err)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def fake_http_json(self, url, payload=None, headers=None, timeout=60):
+        # The body as http_json would send it: json.dumps keeps key order, so this is byte for byte.
+        self.calls.append((url, json.dumps(payload), headers, timeout))
+        if self.errors:
+            raise self.errors.pop(0)
+        return self.reply
+
+    def test_deck_building_sends_the_same_request_as_before(self):
+        messages = [{"role": "user", "content": "Build the decks."}]
+        sealed_sim.call_claude(messages, "model", self.KEY)
+        expected = {"model": "model", "max_tokens": 16000, "system": sealed_sim.SYSTEM_PROMPT,
+                    "tools": [sealed_sim.SUBMIT_TOOL],
+                    "tool_choice": {"type": "tool", "name": "submit_decks"}, "messages": messages}
+        self.assertEqual(self.calls, [(sealed_sim.ANTHROPIC_URL, json.dumps(expected), self.HEADERS, 600)])
+
+    def test_none_leaves_tools_or_tool_choice_out_of_the_request(self):
+        messages = [{"role": "user", "content": "hi"}]
+        cases = (({"tools": None, "tool_choice": None}, ["model", "max_tokens", "system", "messages"]),
+                 ({"tool_choice": None}, ["model", "max_tokens", "system", "tools", "messages"]))
+        for kwargs, keys in cases:
+            with self.subTest(**{k: "None" for k in kwargs}):
+                self.calls.clear()
+                sealed_sim.call_claude(messages, "model", self.KEY, system="Just chat.", **kwargs)
+                body = json.loads(self.calls[0][1])
+                self.assertEqual(list(body), keys)
+                self.assertEqual(body["system"], "Just chat.")
+
+    def test_custom_tools_and_tool_choice_reach_the_request(self):
+        tool = {"name": "take_note", "description": "Save a note.", "input_schema": {"type": "object"}}
+        choice = {"type": "auto"}
+        sealed_sim.call_claude([{"role": "user", "content": "hi"}], "model", self.KEY, system="S",
+                               tools=[tool], tool_choice=choice)
+        body = json.loads(self.calls[0][1])
+        self.assertEqual((body["tools"], body["tool_choice"]), ([tool], choice))
+
+    def test_chat_turn_sends_the_chat_prompt_no_tools_and_the_history_in_order(self):
+        history = [{"role": "user", "content": "Which of my decks is faster?"},
+                   {"role": "assistant", "content": "Me1."},
+                   {"role": "user", "content": "Why?"}]
+        sealed_sim.chat_turn(history, "CHAT PROMPT", "model", self.KEY)
+        self.assertEqual(len(self.calls), 1)
+        url, body, headers, timeout = self.calls[0]
+        self.assertEqual(json.loads(body), {
+            "model": "model", "max_tokens": 4096,
+            "system": [{"type": "text", "text": "CHAT PROMPT", "cache_control": {"type": "ephemeral"}}],
+            "messages": history})
+        self.assertEqual((url, headers, timeout), (sealed_sim.ANTHROPIC_URL, self.HEADERS, 600))
+
+    def test_chat_turn_returns_the_reply_text_and_usage(self):
+        usage = {"input_tokens": 900, "output_tokens": 12, "cache_read_input_tokens": 850}
+        self.reply = {"content": [{"type": "thinking", "thinking": ""}, {"type": "text", "text": "Curve out, "},
+                                  {"type": "text", "text": "then swing."}], "usage": usage}
+        self.assertEqual(sealed_sim.chat_turn([{"role": "user", "content": "How?"}], "S", "model", self.KEY),
+                         ("Curve out, then swing.", usage))
+
+    def test_chat_turn_retries_like_deck_building_and_keeps_the_key_in_the_header(self):
+        self.errors = [ConnectionResetError("reset")]
+        sealed_sim.chat_turn([{"role": "user", "content": "hi"}], "S", "model", self.KEY)
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.sleeps, [10])
+        self.assertIn("retrying in 10s", self.out.getvalue())
+        for url, body, headers, timeout in self.calls:
+            self.assertEqual(headers["x-api-key"], self.KEY)
+            self.assertNotIn(self.KEY, url + body)
+        self.assertNotIn(self.KEY, self.out.getvalue() + self.err.getvalue())
+
+    def chat_plan(self):
+        """A plan.json as write_decks saves it, plus stray keys the prompt must leave out."""
+        return {"analysis": "Green is deep.", "player": "alice@example.com",
+                "mine": [{"label": "Me1 RG Landfall", "file": "me1_RG-Landfall.dck", "likelihood": 0,
+                          "colors": "RG", "plan": "Ramp and stomp.", "owner": "alice"}],
+                "theirs": [{"label": "Opp1 WU Fliers", "file": "opp1_WU-Fliers.dck", "likelihood": 0.75,
+                            "colors": "WU", "plan": "Fly over."},
+                           {"label": "Opp2 B Removal", "file": "opp2_B-Removal.dck", "likelihood": 0.25,
+                            "colors": "B", "plan": "Kill everything."}]}
+
+    def test_chat_prompt_has_both_pools_every_deck_and_plan_and_the_analysis(self):
+        opp_pool = {"Lightning Bolt": POOL["Lightning Bolt"]}
+        prompt = sealed_sim.chat_system_prompt(POOL, opp_pool, self.chat_plan())
+        self.assertTrue(prompt.startswith(sealed_sim.CHAT_ROLE))
+        for text in (sealed_sim.pool_to_text(POOL, "MY POOL"), sealed_sim.pool_to_text(opp_pool, "OPPONENT'S POOL"),
+                     "Green is deep.", "## Me1 RG Landfall (RG)\nRamp and stomp.",
+                     "## Opp1 WU Fliers (WU) - likelihood 75%\nFly over.",
+                     "## Opp2 B Removal (B) - likelihood 25%\nKill everything."):
+            self.assertIn(text, prompt)
+
+    def test_chat_prompt_holds_no_user_details_or_file_names_and_is_stable(self):
+        plan = self.chat_plan()
+        before = json.dumps(plan)
+        prompt = sealed_sim.chat_system_prompt(POOL, POOL, plan)
+        for text in ("alice", "@", ".dck"):
+            self.assertNotIn(text, prompt)
+        self.assertEqual(json.dumps(plan), before)
+        self.assertEqual(sealed_sim.chat_system_prompt(POOL, POOL, plan), prompt)  # same bytes keep the cache warm
+
+    def test_chat_turn_never_sends_emails_or_handles_from_included_text(self):
+        plan = self.chat_plan()
+        plan["analysis"] = "Built for player@example.invalid. Green is deep."
+        plan["mine"][0]["plan"] = "Ramp and stomp, says @someone"
+        plan["theirs"][0]["label"] = "Opp1 WU Fliers by @rival"
+        plan["theirs"][1]["plan"] = "Kill everything. Ask rival@ or @"
+        # A card Scryfall didn't know keeps the name typed in the pool file.
+        entry = {"qty": 1, "name": "Card from owner@example.invalid", "set": "", "number": "", "id": ""}
+        opp_pool = sealed_sim.build_pool([entry], {"by_id": {}, "by_name": {}})
+        prompt = sealed_sim.chat_system_prompt(POOL, opp_pool, plan)
+        sealed_sim.chat_turn([{"role": "user", "content": "hi"}], prompt, "model", self.KEY)
+        sent = json.loads(self.calls[0][1])["system"][0]["text"]
+        self.assertNotIn("@", sent)
+        for text in ("Built for [removed] Green is deep.", "Ramp and stomp, says [removed]",
+                     "## Opp1 WU Fliers by [removed] (WU)", "Kill everything. Ask [removed] or [removed]",
+                     "1x Card from [removed] |"):
+            self.assertIn(text, sent)
+
+    def test_chat_prompt_keeps_long_words_and_the_spacing_around_a_removed_one(self):
+        long_word = "x" * 50_000  # an unanchored "@" pattern takes quadratic time on this
+        plan = self.chat_plan()
+        plan["analysis"] = f"{long_word}\nBuilt for player@example.invalid today"
+        prompt = sealed_sim.chat_system_prompt(POOL, POOL, plan)
+        self.assertIn(f"=== ANALYSIS ===\n{long_word}\nBuilt for [removed] today\n", prompt)
+
+
 class SlimCardTest(unittest.TestCase):
     def test_single_faced_card(self):
         card = {"name": "Horta", "mana_cost": "{3}{G}", "cmc": 4.0,
