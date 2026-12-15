@@ -276,6 +276,8 @@ class FakeForge:
 
     def communicate(self, timeout=None):
         self.timeouts.append(timeout)
+        if len(self.timeouts) > 50:
+            raise AssertionError("Forge was never ended")  # fail rather than spin forever
         output = self.script(self)
         if self.returncode is None:
             self.returncode = 0
@@ -301,18 +303,28 @@ def runs_until_killed(proc, output=""):
 
 
 def pipes_held(proc):
-    """Play a Forge whose pipes stay open even after kill(), as when a wrapper's Java outlives it."""
+    """Play a Forge whose pipes stay open even after kill(), as when a wrapper's Java outlives it.
+
+    Like POSIX, each TimeoutExpired carries the raw bytes read so far.
+    """
     timeout = proc.timeouts[-1]
     if timeout is None:
         raise AssertionError("communicate() without a timeout would hang here")
     time.sleep(min(timeout, 0.05))
-    raise subprocess.TimeoutExpired(proc.cmd, timeout, output=b"Forge starting\n")
+    raise subprocess.TimeoutExpired(proc.cmd, timeout, output=b"Forge starting\n",
+                                    stderr=b"Exception in thread main\n")
 
 
 def jumping_clock():
-    """Patch sealed_sim's clock so each reading is 1000 s later: a batch's deadline passes at once."""
+    """Patch sealed_sim's monotonic clock so each reading is 1000 s later: a batch's deadline passes at once."""
     clock = itertools.count(0, 1000)
-    return mock.patch.object(sealed_sim, "time", types.SimpleNamespace(time=lambda: next(clock)))
+    return mock.patch.object(sealed_sim, "time", types.SimpleNamespace(time=time.time, monotonic=lambda: next(clock)))
+
+
+def assert_wait_budgets(test, proc):
+    """Forge was killed; each wait before that took _POLL_SECS, the drain after it _DRAIN_SECS."""
+    test.assertTrue(proc.killed.is_set())
+    test.assertEqual(proc.timeouts, [sealed_sim._POLL_SECS] * (len(proc.timeouts) - 1) + [sealed_sim._DRAIN_SECS])
 
 
 def first_deck(cmd):
@@ -436,19 +448,20 @@ class RunBatchResumeTest(TempDirTest):
                 raise subprocess.TimeoutExpired(proc.cmd, proc.timeouts[-1])  # still running
             return ""
         for game_timeout, deadline in ((None, self.GAMES * 300 + 600), (60, self.GAMES * 60 + 600)):
-            with self.subTest(game_timeout=game_timeout):
-                readings = iter([0, deadline - 1, deadline + 1])
-                clock = types.SimpleNamespace(time=lambda: next(readings, deadline + 1))
-                with mock.patch.object(sealed_sim, "time", clock):
-                    self.run_batch(game_timeout=game_timeout, fresh=True, script=script)
-                proc = self.launches[0]
-                self.assertIsInstance(proc.cmd, list)
-                self.assertEqual(proc.kwargs, {"cwd": self.dir, "stdout": subprocess.PIPE,
-                                               "stderr": subprocess.PIPE, "text": True, "errors": "replace"})
-                # Still running a second before the deadline, killed a second after: two waits, then the drain.
-                self.assertTrue(proc.killed.is_set())
-                self.assertEqual(len(proc.timeouts), 3, proc.timeouts)
-                self.assertNotIn(None, proc.timeouts, "an unbounded communicate() would hang")
+            for wall_jump in (10 ** 6, -10 ** 6):  # the wall clock leaps; only the monotonic clock may count
+                with self.subTest(game_timeout=game_timeout, wall_jump=wall_jump):
+                    readings = iter([0, deadline - 1, deadline + 1])
+                    clock = types.SimpleNamespace(time=itertools.count(0, wall_jump).__next__,
+                                                  monotonic=lambda: next(readings, deadline + 1))
+                    with mock.patch.object(sealed_sim, "time", clock):
+                        self.run_batch(game_timeout=game_timeout, fresh=True, script=script)
+                    proc = self.launches[0]
+                    self.assertIsInstance(proc.cmd, list)
+                    self.assertEqual(proc.kwargs, {"cwd": self.dir, "stdout": subprocess.PIPE,
+                                                   "stderr": subprocess.PIPE, "text": True, "errors": "replace"})
+                    # Still running a second before the deadline, killed a second after: two waits, then the drain.
+                    assert_wait_budgets(self, proc)
+                    self.assertEqual(len(proc.timeouts), 3, proc.timeouts)
 
     def test_timed_out_batch_is_killed_and_logged_with_its_output(self):
         def script(proc):
@@ -467,11 +480,10 @@ class RunBatchResumeTest(TempDirTest):
     def test_batch_past_its_deadline_is_ended_even_if_its_pipes_stay_open(self):
         with jumping_clock():
             self.run_batch(script=pipes_held)
-        proc = self.launches[0]
-        self.assertTrue(proc.killed.is_set())
-        self.assertNotIn(None, proc.timeouts, "an unbounded communicate() would hang")
+        assert_wait_budgets(self, self.launches[0])
+        # What the drain read before it gave up, stderr included, is kept.
         self.assertTrue(self.job["log"].read_text(encoding="utf-8").endswith(
-            "Forge starting\n\n--- stderr ---\n\n--- batch timed out ---"))
+            "Forge starting\n\n--- stderr ---\nException in thread main\n\n--- batch timed out ---"))
         self.assertEqual(self.live, [])
 
 
@@ -538,9 +550,7 @@ class RunSimTest(TempDirTest):
         self.assertIsNone(self.run_sim([(0, 0)], script, cancel))
         self.assertLess(time.monotonic() - started, 2)
         self.assertEqual([forge_games(p.cmd) for p in self.launches], [1, 2], "a batch started after cancel")
-        batch = self.launches[1]
-        self.assertTrue(batch.killed.is_set())
-        self.assertNotIn(None, batch.timeouts, "an unbounded communicate() would hang")
+        assert_wait_budgets(self, self.launches[1])
         self.assertEqual(self.logs(), ["probe_m1_o1.log"])
 
     def test_a_test_game_error_only_on_stderr_reaches_the_message(self):

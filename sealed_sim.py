@@ -527,14 +527,15 @@ def run_batch(job, base_cmd, cwd, deck_dir, args, stopped, live):
         proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True, errors="replace")
         live.append(proc)
-    deadline = start + job["games"] * (args.game_timeout or 300) + 600
+    # Monotonic, so a wall-clock change can't shorten or stretch the batch's time limit.
+    deadline = time.monotonic() + job["games"] * (args.game_timeout or 300) + 600
     killed = False
     while True:
         try:
             stdout, stderr = proc.communicate(timeout=_POLL_SECS)  # retrying after a timeout loses no output
             break
         except subprocess.TimeoutExpired:
-            if stopped() or time.time() > deadline:
+            if stopped() or time.monotonic() > deadline:
                 killed = True
                 break
     if killed:
