@@ -254,16 +254,19 @@ DECK_SCHEMA = {
                 "type": "object",
                 "properties": {"count": {"type": "integer"}, "name": {"type": "string"}},
                 "required": ["count", "name"],
+                "additionalProperties": False,
             },
         },
         "sideboard_notes": {"type": "string", "description": "Optional swaps worth considering."},
     },
     "required": ["name", "colors", "likelihood", "plan", "main"],
+    "additionalProperties": False,
 }
 
 SUBMIT_TOOL = {
     "name": "submit_decks",
     "description": "Submit the user's recommended builds and the opponent's predicted builds.",
+    "strict": True,  # input must match input_schema; kept out of it, so --manual's prompt.md never shows it
     "input_schema": {
         "type": "object",
         "properties": {
@@ -273,6 +276,7 @@ SUBMIT_TOOL = {
             "opponent_decks": {"type": "array", "items": DECK_SCHEMA},
         },
         "required": ["analysis", "my_decks", "opponent_decks"],
+        "additionalProperties": False,
     },
 }
 
@@ -286,14 +290,15 @@ def build_user_prompt(my_pool, opp_pool, notes):
 
 
 SUBMIT_TOOLS = [SUBMIT_TOOL]
-SUBMIT_CHOICE = {"type": "tool", "name": "submit_decks"}
+SUBMIT_CHOICE = {"type": "auto"}  # the default model rejects a forced tool_choice ("tool" or "any")
 
 
 def call_claude(messages, model, api_key, max_tokens=16000, system=SYSTEM_PROMPT, tools=SUBMIT_TOOLS,
                 tool_choice=SUBMIT_CHOICE):
-    """The defaults build decks. system is a string or a list of content blocks;
-    tools=None or tool_choice=None leaves that key out of the request. To turn tools off, pass both
-    as None; custom tools need a matching tool_choice (or None), since the default forces submit_decks."""
+    """The defaults build decks: the strict submit_decks tool with tool_choice auto, so a reply may
+    still lack the call (find_tool_use raises SimError then). system is a string or a list of content
+    blocks; tools=None or tool_choice=None leaves that key out of the request. To turn tools off, pass
+    both as None."""
     body = {"model": model, "max_tokens": max_tokens, "system": system}
     if tools is not None:
         body["tools"] = tools
