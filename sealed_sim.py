@@ -21,6 +21,7 @@ import json
 import math
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -542,8 +543,32 @@ def has_every_game(text, games):
 _LAUNCH_LOCK = threading.Lock()
 # How often a wait wakes to check whether the run is stopping (short waits also let Ctrl+C in on Windows).
 _POLL_SECS = 0.5
-# After killing Forge, how long to wait for the rest of its output (a wrapper's leftover Java can hold the pipes).
+# After ending Forge, how long to wait for the rest of its output (Java a failed tree kill left running can
+# hold the pipes); also the most taskkill may take.
 _DRAIN_SECS = 10
+_WINDOWS = os.name == "nt"
+
+
+def kill_tree(proc):
+    """End a Forge launch and every process it started, then the launch itself. Never raises.
+
+    `java` can be a launcher that starts the real Java, and forge.cmd/forge.sh start Java too: killing
+    only proc would leave that Java running, holding Forge's output pipes.
+    """
+    if _WINDOWS:
+        # An absolute path, so no taskkill.exe in the current folder or on PATH runs in its place.
+        taskkill = os.environ.get("SystemRoot", r"C:\Windows") + r"\System32\taskkill.exe"
+        try:
+            subprocess.run([taskkill, "/F", "/T", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=_DRAIN_SECS)
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # proc.kill() below still ends the launch itself
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)  # Forge runs in its own session, so its group is its tree
+        except (ProcessLookupError, PermissionError):
+            pass  # already gone
+    proc.kill()
 
 
 def run_batch(job, base_cmd, cwd, deck_dir, args, stopped, live):
@@ -569,8 +594,9 @@ def run_batch(job, base_cmd, cwd, deck_dir, args, stopped, live):
     with _LAUNCH_LOCK:
         if stopped():
             return None
+        # Its own session on Mac/Linux, so kill_tree can end its whole process group (Windows ignores it).
         proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, errors="replace")
+                                text=True, errors="replace", start_new_session=True)
         live.append(proc)
     # Monotonic, so a wall-clock change can't shorten or stretch the batch's time limit.
     deadline = time.monotonic() + job["games"] * (args.game_timeout or 300) + 600
@@ -584,7 +610,7 @@ def run_batch(job, base_cmd, cwd, deck_dir, args, stopped, live):
                 killed = True
                 break
     if killed:
-        proc.kill()
+        kill_tree(proc)
         proc.wait()
         try:
             stdout, stderr = proc.communicate(timeout=_DRAIN_SECS)
@@ -699,9 +725,7 @@ def run_sim(plan, pairs, args, progress=None, cancel=None):
             with _LAUNCH_LOCK:
                 for proc in live:
                     if proc.poll() is None:
-                        # shortcut: kill() ends only the process we started; a forge.sh/forge.cmd wrapper's
-                        # child Java may survive it. Use a process-tree kill if that shows up.
-                        proc.kill()
+                        kill_tree(proc)
 
 
 def cmd_sim(args):
