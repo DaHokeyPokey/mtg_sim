@@ -292,7 +292,8 @@ SUBMIT_CHOICE = {"type": "tool", "name": "submit_decks"}
 def call_claude(messages, model, api_key, max_tokens=16000, system=SYSTEM_PROMPT, tools=SUBMIT_TOOLS,
                 tool_choice=SUBMIT_CHOICE):
     """The defaults build decks. system is a string or a list of content blocks;
-    tools=None or tool_choice=None leaves that key out of the request."""
+    tools=None or tool_choice=None leaves that key out of the request. To turn tools off, pass both
+    as None; custom tools need a matching tool_choice (or None), since the default forces submit_decks."""
     body = {"model": model, "max_tokens": max_tokens, "system": system}
     if tools is not None:
         body["tools"] = tools
@@ -336,7 +337,9 @@ decks against each other. You can't change the decks; if asked for changes, desc
 
 def chat_system_prompt(my_pool, opp_pool, plan):
     """The chat's system prompt from both pools and plan.json. Only card lists and deck text go in,
-    nothing about the user and no file names."""
+    no file names. Any word with an "@" (emails, @handles) becomes "[removed]"; a plain username
+    without "@" can't be told apart from deck text, so callers must keep those out of plan.json
+    and the pool's card names."""
     parts = [CHAT_ROLE, "", pool_to_text(my_pool, "MY POOL"), "", pool_to_text(opp_pool, "OPPONENT'S POOL"),
              "", "=== ANALYSIS ===", plan.get("analysis", "")]
     for side, title in (("mine", "MY DECKS"), ("theirs", "OPPONENT'S LIKELY DECKS")):
@@ -344,7 +347,7 @@ def chat_system_prompt(my_pool, opp_pool, plan):
         for d in plan[side]:
             odds = f" - likelihood {d['likelihood']:.0%}" if side == "theirs" else ""
             parts += ["", f"## {d['label']} ({d.get('colors', '')}){odds}", d.get("plan", "")]
-    return "\n".join(parts)
+    return re.sub(r"\S*@\S*", "[removed]", "\n".join(parts))
 
 
 def chat_turn(history, system_text, model, api_key):

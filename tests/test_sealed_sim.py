@@ -395,7 +395,6 @@ class ChatCallTest(unittest.TestCase):
     def test_none_leaves_tools_or_tool_choice_out_of_the_request(self):
         messages = [{"role": "user", "content": "hi"}]
         cases = (({"tools": None, "tool_choice": None}, ["model", "max_tokens", "system", "messages"]),
-                 ({"tools": None}, ["model", "max_tokens", "system", "tool_choice", "messages"]),
                  ({"tool_choice": None}, ["model", "max_tokens", "system", "tools", "messages"]))
         for kwargs, keys in cases:
             with self.subTest(**{k: "None" for k in kwargs}):
@@ -404,6 +403,14 @@ class ChatCallTest(unittest.TestCase):
                 body = json.loads(self.calls[0][1])
                 self.assertEqual(list(body), keys)
                 self.assertEqual(body["system"], "Just chat.")
+
+    def test_custom_tools_and_tool_choice_reach_the_request(self):
+        tool = {"name": "take_note", "description": "Save a note.", "input_schema": {"type": "object"}}
+        choice = {"type": "auto"}
+        sealed_sim.call_claude([{"role": "user", "content": "hi"}], "model", self.KEY, system="S",
+                               tools=[tool], tool_choice=choice)
+        body = json.loads(self.calls[0][1])
+        self.assertEqual((body["tools"], body["tool_choice"]), ([tool], choice))
 
     def test_chat_turn_sends_the_chat_prompt_no_tools_and_the_history_in_order(self):
         history = [{"role": "user", "content": "Which of my decks is faster?"},
@@ -464,6 +471,24 @@ class ChatCallTest(unittest.TestCase):
             self.assertNotIn(text, prompt)
         self.assertEqual(json.dumps(plan), before)
         self.assertEqual(sealed_sim.chat_system_prompt(POOL, POOL, plan), prompt)  # same bytes keep the cache warm
+
+    def test_chat_turn_never_sends_emails_or_handles_from_included_text(self):
+        plan = self.chat_plan()
+        plan["analysis"] = "Built for player@example.invalid. Green is deep."
+        plan["mine"][0]["plan"] = "Ramp and stomp, says @someone"
+        plan["theirs"][0]["label"] = "Opp1 WU Fliers by @rival"
+        plan["theirs"][1]["plan"] = "Kill everything. Ask rival@ or @"
+        # A card Scryfall didn't know keeps the name typed in the pool file.
+        entry = {"qty": 1, "name": "Card from owner@example.invalid", "set": "", "number": "", "id": ""}
+        opp_pool = sealed_sim.build_pool([entry], {"by_id": {}, "by_name": {}})
+        prompt = sealed_sim.chat_system_prompt(POOL, opp_pool, plan)
+        sealed_sim.chat_turn([{"role": "user", "content": "hi"}], prompt, "model", self.KEY)
+        sent = json.loads(self.calls[0][1])["system"][0]["text"]
+        self.assertNotIn("@", sent)
+        for text in ("Built for [removed] Green is deep.", "Ramp and stomp, says [removed]",
+                     "## Opp1 WU Fliers by [removed] (WU)", "Kill everything. Ask [removed] or [removed]",
+                     "1x Card from [removed] |"):
+            self.assertIn(text, sent)
 
 
 class SlimCardTest(unittest.TestCase):
