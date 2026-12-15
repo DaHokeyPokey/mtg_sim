@@ -1392,6 +1392,26 @@ class RunSimTest(TempDirTest):
                                           "on_play_wins": 3, "on_play_games": 3,
                                           "on_draw_wins": 5, "on_draw_games": 7}})
 
+    def test_a_draw_counts_on_neither_side_and_a_one_sided_matchup_falls_back_to_all_games(self):
+        self.plan = {"mine": self.plan["mine"][:1], "theirs": self.plan["theirs"][:1]}
+        self.args.games = self.args.batch = 2  # one batch, my deck in seat 1
+        output = ("Turn: Turn 1 (Ai(1)-Me1)\nGame Outcome: Turn 7\n" + win(1, seat=1)  # I play first and win
+                  + "Turn: Turn 1 (Ai(2)-Opp1)\nGame Outcome: Turn 9\n" + draw(2))    # they play first: a draw
+        stats = self.run_sim([(0, 0)], lambda proc: win(1) if forge_games(proc.cmd) == 1 else output)
+        self.assertEqual(stats, {(0, 0): {"me": 1, "opp": 0, "draws": 1, "missing": 0,
+                                          "on_play_wins": 1, "on_play_games": 1,
+                                          "on_draw_wins": 0, "on_draw_games": 0}})
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            sealed_sim.report(self.plan, stats, self.dir)
+        text = (self.dir / "results.txt").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(text[4], f"  vs {'Opp1 WU':<32} 100.0%  (21%-100%, 1 games)  all games (play/draw blend n/a)"
+                                  "  [1 draws]")
+        with open(self.dir / "results.csv", newline="", encoding="utf-8") as fh:
+            row = next(csv.DictReader(fh))
+        self.assertEqual([row[c] for c in ("draws", "on_play_wins", "on_play_games", "on_draw_games",
+                                           "blend_win_pct", "blend_ci_low", "blend_ci_high")],
+                         ["1", "1", "1", "0", "", "", ""])
+
     def test_a_failed_test_game_on_the_second_pair_stops_the_run(self):
         self.args.workers = 1
 
@@ -1487,22 +1507,70 @@ class ReportTest(TempDirTest):
                    "on_draw_wins", "on_draw_games", "on_draw_win_pct", "on_draw_ci_low", "on_draw_ci_high",
                    "blend_win_pct", "blend_ci_low", "blend_ci_high"]
 
+    # My deck won 80% on the play and 80% on the draw.
+    EIGHTY = {"me": 16, "opp": 4, "draws": 0, "missing": 0, "on_play_wins": 8, "on_play_games": 10,
+              "on_draw_wins": 8, "on_draw_games": 10}
+
     def setUp(self):
         super().setUp()
+        self.report([("Opp1 WU", 0.75), ("Opp2 BR", 0.25)], [
+            {"me": 60, "opp": 50, "draws": 2, "missing": 1, "on_play_wins": 50, "on_play_games": 100,
+             "on_draw_wins": 10, "on_draw_games": 10},
+            # One-sided: my deck was never on the play, and 5 games logged no first player.
+            {"me": 33, "opp": 12, "draws": 0, "missing": 0, "on_play_wins": 0, "on_play_games": 0,
+             "on_draw_wins": 30, "on_draw_games": 40}])
+
+    def report(self, opponents, stats):
+        """Report Me1 RG against each (label, likelihood) with its stats; read back the text and CSV."""
         plan = {"mine": [{"label": "Me1 RG"}],
-                "theirs": [{"label": "Opp1 WU", "likelihood": 0.75}, {"label": "Opp2 BR", "likelihood": 0.25}]}
-        stats = {(0, 0): {"me": 60, "opp": 50, "draws": 2, "missing": 1, "on_play_wins": 50, "on_play_games": 100,
-                          "on_draw_wins": 10, "on_draw_games": 10},
-                 # One-sided: my deck was never on the play, and 5 games logged no first player.
-                 (0, 1): {"me": 33, "opp": 12, "draws": 0, "missing": 0, "on_play_wins": 0, "on_play_games": 0,
-                          "on_draw_wins": 30, "on_draw_games": 40}}
+                "theirs": [{"label": label, "likelihood": lk} for label, lk in opponents]}
         with mock.patch("sys.stdout", new_callable=io.StringIO):
-            sealed_sim.report(plan, stats, self.dir)
+            sealed_sim.report(plan, {(0, j): s for j, s in enumerate(stats)}, self.dir)
         self.text = (self.dir / "results.txt").read_text(encoding="utf-8").splitlines()
         with open(self.dir / "results.csv", newline="", encoding="utf-8") as fh:
             self.header = next(csv.reader(fh))
             fh.seek(0)
             self.rows = list(csv.DictReader(fh))
+
+    def test_no_decided_games_is_n_a_and_leaves_the_expected_number_n_a(self):
+        # Only draws and games with no result: missing evidence must not count as losses.
+        nothing = dict(sealed_sim.EMPTY_STATS, draws=3, missing=2)
+        self.report([("Opp1 WU", 0.5), ("Opp2 BR", 0.5)], [self.EIGHTY, nothing])
+        self.assertEqual(self.text[3:9], [
+            "Me1 RG",
+            f"  vs {'Opp1 WU':<32}  80.0%  (58%-90%, 20 games)",
+            "      on the play 80.0% (49%-94%, 10 games)  |  on the draw 80.0% (49%-94%, 10 games)"
+            "  |  all games 80.0%",
+            f"  vs {'Opp2 BR':<32}    n/a  (0 decided games)  [3 draws, 2 games with no result]",
+            "      on the play n/a (0 games)  |  on the draw n/a (0 games)  |  all games n/a",
+            "  => expected vs this opponent (weighted by likelihood): n/a (no decided games vs Opp2 BR)",
+        ])
+        # The CSV is unchanged: the same columns and the same values as before for 0 decided games.
+        self.assertEqual([self.rows[1][c] for c in self.OLD_COLUMNS],
+                         ["Me1 RG", "Opp2 BR", "0.5", "0", "0", "3", "2", "0.0", "0.0", "0.0"])
+        self.assertEqual([self.rows[1][c] for c in self.NEW_COLUMNS], ["0", "0", "", "", "", "0", "0", "", "", "",
+                                                                       "", "", ""])
+
+    def test_a_real_0_win_matchup_counts_and_an_unlikely_deck_with_no_games_does_not(self):
+        swept = {"me": 0, "opp": 10, "draws": 0, "missing": 0, "on_play_wins": 0, "on_play_games": 5,
+                 "on_draw_wins": 0, "on_draw_games": 5}
+        self.report([("Opp1 WU", 0.5), ("Opp2 BR", 0.5), ("Opp3 GW", 0)],
+                    [swept, self.EIGHTY, dict(sealed_sim.EMPTY_STATS)])
+        self.assertEqual(self.text[4], f"  vs {'Opp1 WU':<32}   0.0%  (0%-31%, 10 games)")
+        self.assertEqual(self.text[8], f"  vs {'Opp3 GW':<32}    n/a  (0 decided games)")
+        # 0.5 x 0.0% + 0.5 x 80.0%; Opp3 GW has likelihood 0, so its missing games don't matter.
+        self.assertEqual(self.text[10], "  => expected vs this opponent (weighted by likelihood): 40.0%")
+
+    def test_the_headline_names_decided_games_with_no_logged_first_player(self):
+        # One win on the play and one on the draw, plus 8 losses whose first player wasn't logged.
+        self.report([("Opp1 WU", 1)], [{"me": 2, "opp": 8, "draws": 0, "missing": 0, "on_play_wins": 1,
+                                        "on_play_games": 1, "on_draw_wins": 1, "on_draw_games": 1}])
+        self.assertEqual(self.text[4:7], [
+            f"  vs {'Opp1 WU':<32} 100.0%  (44%-100%, 10 games, 8 with no logged first player)",
+            "      on the play 100.0% (21%-100%, 1 games)  |  on the draw 100.0% (21%-100%, 1 games)"
+            "  |  all games 20.0%",
+            "  => expected vs this opponent (weighted by likelihood): 100.0%",
+        ])
 
     def test_text_headline_is_the_blend_with_each_side_and_all_games_below(self):
         self.assertEqual(self.text[1], "RESULTS (your win % per matchup: 50/50 play/draw blend, 95% range, "

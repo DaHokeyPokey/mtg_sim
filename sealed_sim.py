@@ -873,7 +873,7 @@ def report(plan, stats, out_dir):
     rows, lines = [], ["", "RESULTS (your win % per matchup: 50/50 play/draw blend, 95% range, draws excluded)", ""]
     for i, me in enumerate(plan["mine"]):
         lines.append(me["label"])
-        expected, used_all_games = 0.0, False
+        expected, used_all_games, undecided = 0.0, False, []
         for j, opp in enumerate(plan["theirs"]):
             s = stats.get((i, j), EMPTY_STATS)
             n = s["me"] + s["opp"]
@@ -888,24 +888,37 @@ def report(plan, stats, out_dir):
                              else f"{name} n/a (0 games)")
             b = blend(s["on_play_wins"], s["on_play_games"], s["on_draw_wins"], s["on_draw_games"])
             head, head_lo, head_hi = b or (pct, lo, hi)
-            used_all_games = used_all_games or not b
-            expected += head * opp.get("likelihood", 0)
+            unknown = n - s["on_play_games"] - s["on_draw_games"]  # decided, but no first player logged
             extra = []
             if s["draws"]:
                 extra.append(f"{s['draws']} draws")
             if s["missing"]:
                 extra.append(f"{s['missing']} games with no result")
-            lines.append(f"  vs {opp['label']:<32} {head:6.1%}  ({head_lo:.0%}-{head_hi:.0%}, {n} games)"
-                         + ("" if b else "  all games (play/draw blend n/a)")
-                         + (f"  [{', '.join(extra)}]" if extra else ""))
-            lines.append("      " + "  |  ".join(sides + [f"all games {pct:.1%}"]))
+            if not n:
+                # No decided games is no evidence, not a loss: leave it out of the expected number.
+                if opp.get("likelihood", 0) > 0:
+                    undecided.append(opp["label"])
+                headline = f"{'n/a':>6}  (0 decided games)"
+            else:
+                used_all_games = used_all_games or not b
+                expected += head * opp.get("likelihood", 0)
+                headline = f"{head:6.1%}  ({head_lo:.0%}-{head_hi:.0%}, {n} games"
+                if b and unknown:
+                    headline += f", {unknown} with no logged first player"
+                headline += ")" if b else ")  all games (play/draw blend n/a)"
+            lines.append(f"  vs {opp['label']:<32} {headline}" + (f"  [{', '.join(extra)}]" if extra else ""))
+            lines.append("      " + "  |  ".join(sides + [f"all games {pct:.1%}" if n else "all games n/a"]))
             rows.append({"my_deck": me["label"], "opponent_deck": opp["label"],
                          "opponent_likelihood": round(opp.get("likelihood", 0), 3),
                          "my_wins": s["me"], "opp_wins": s["opp"], "draws": s["draws"],
                          "no_result": s["missing"], "win_pct": round(pct, 4),
                          "ci_low": round(lo, 4), "ci_high": round(hi, 4), **split, **pct_cols("blend", b)})
-        lines.append(f"  => expected vs this opponent (weighted by likelihood): {expected:.1%}"
-                     + ("  (all games where the blend is n/a)" if used_all_games else ""))
+        if undecided:
+            lines.append("  => expected vs this opponent (weighted by likelihood): "
+                         f"n/a (no decided games vs {', '.join(undecided)})")
+        else:
+            lines.append(f"  => expected vs this opponent (weighted by likelihood): {expected:.1%}"
+                         + ("  (all games where the blend is n/a)" if used_all_games else ""))
         lines.append("")
     lines.append("Forge's AI pilots both decks, so use these to compare decks, not as exact odds.")
     text = "\n".join(lines)
