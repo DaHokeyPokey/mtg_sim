@@ -60,7 +60,7 @@ python sealed_sim.py sim --forge <path to Forge jar> --games 1000
 | `--model` | claude-opus-5-5 | Use `claude-sonnet-5-5` for a cheaper build step |
 | `--notes` | | Extra context for Claude, e.g. `--notes "they played mono-red last week"` |
 | `--out` | run | Output folder. Use a new one per opponent |
-| `--fresh` | off | Ignore earlier logs. Without it, re-running `sim` resumes where it stopped |
+| `--fresh` | off | Ignore earlier logs. Without it, re-running `sim` reuses a batch only if it finished every game with the same decks and settings; logs from older versions run again once |
 
 ## If something goes wrong
 

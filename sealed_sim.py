@@ -472,13 +472,24 @@ def parse_log(text):
 
 
 def batch_fingerprint(cmd, deck_dir, job):
-    """First line of a batch log: changes when the Forge command or either deck file changes."""
+    """First line of a batch log: changes when the Forge command or either deck file changes.
+
+    None if a deck can't be read: Forge still runs and reports it, but the log is never reused.
+    """
     h = hashlib.sha256(json.dumps(cmd).encode("utf-8"))
-    for name in (job["first"], job["second"]):
-        path = deck_dir / name
-        # A missing deck still goes to Forge, which reports it as before.
-        h.update(hashlib.sha256(path.read_bytes()).digest() if path.exists() else b"missing")
+    try:
+        for name in (job["first"], job["second"]):
+            h.update(hashlib.sha256((deck_dir / name).read_bytes()).digest())
+    except OSError:
+        return None
     return "fingerprint: " + h.hexdigest()
+
+
+def has_every_game(text, games):
+    """True if the log has exactly one result (win or draw) for each game 1..games."""
+    # Forge numbers the games of each launch from 1.
+    numbers = [int(m.group(1)) for regex in (RESULT_RE, DRAW_RE) for m in regex.finditer(text)]
+    return sorted(numbers) == list(range(1, games + 1))
 
 
 def run_batch(job, base_cmd, cwd, deck_dir, args):
@@ -488,11 +499,11 @@ def run_batch(job, base_cmd, cwd, deck_dir, args):
     if args.game_timeout:
         cmd += ["-c", str(args.game_timeout)]
     fingerprint = batch_fingerprint(cmd, deck_dir, job)
-    if log_path.exists() and not args.fresh:
+    if fingerprint and log_path.exists() and not args.fresh:
         text = log_path.read_text(encoding="utf-8", errors="replace")
-        wins, draws = parse_log(text)
         # Reuse only a log from this exact batch that has a result for every game.
-        if text.partition("\n")[0] == fingerprint and sum(wins.values()) + draws >= job["games"]:
+        if text.partition("\n")[0] == fingerprint and has_every_game(text, job["games"]):
+            wins, draws = parse_log(text)
             return job, wins, draws, 0.0, True
     start = time.time()
     try:
@@ -501,7 +512,8 @@ def run_batch(job, base_cmd, cwd, deck_dir, args):
         text = (proc.stdout or "") + "\n--- stderr ---\n" + (proc.stderr or "")
     except subprocess.TimeoutExpired as exc:
         text = f"{exc.stdout or ''}\n--- batch timed out ---"
-    log_path.write_text(fingerprint + "\n" + " ".join(cmd) + "\n\n" + text, encoding="utf-8")
+    log_path.write_text((fingerprint or "fingerprint: unavailable") + "\n" + " ".join(cmd) + "\n\n" + text,
+                        encoding="utf-8")
     wins, draws = parse_log(text)
     return job, wins, draws, time.time() - start, False
 
