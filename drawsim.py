@@ -32,7 +32,22 @@ def card_info(name, by_name):
     if "Land" in card["type"].split(" // ")[0]:
         # shortcut: fetch lands and other indirect fixing count as colorless; upgrade if the cache ever stores produced_mana
         return {"name": card["name"], "land": card["colors"], "mv": 0, "pips": ()}
-    return {"name": card["name"], "land": "", "mv": int(card["mv"]), "pips": cost_pips(card["cost"])}
+    cost = card["cost"]
+    # The cache holds a split card's combined mana value; on curve means the front half.
+    mv = mana_value(cost.split(" // ")[0]) if " // " in cost else int(card["mv"])
+    return {"name": card["name"], "land": "", "mv": mv, "pips": cost_pips(cost)}
+
+
+def mana_value(cost):
+    """A cost's mana value: {3} counts 3, {X} 0, {2/W} 2, any other symbol 1."""
+    total = 0
+    for symbol in re.findall(r"\{([^}]*)\}", cost):
+        first = symbol.split("/")[0]
+        if first.isdigit():
+            total += int(first)
+        elif symbol not in ("X", "Y", "Z"):
+            total += 1
+    return total
 
 
 def cost_pips(cost):
@@ -105,11 +120,17 @@ def simulate(deck, by_name, games=10000, seed=0, on_play=True):
     """Draw the deck `games` times and report mulligans, land drops, colors and castable spells.
 
     deck is a list of (count, name); by_name is card_cache.json's by_name dict.
-    All results are shares of games (0.0-1.0). Raises ValueError naming any card
-    missing from the cache.
+    spells[name]["copies"] is a count and castable_on_curve is the copies-weighted
+    mean of the spells' on_curve; everything else is a share of games (0.0-1.0).
+    Raises ValueError naming any card missing from the cache, for a negative
+    count, or when games is under 1.
     """
+    if games < 1:
+        raise ValueError(f"games must be at least 1, not {games}.")
     cards, missing = {}, []
     for count, name in deck:
+        if count < 0:
+            raise ValueError(f"A card count can't be negative: {count} {name}.")
         card = card_info(name, by_name)
         if card is None:
             missing.append(name)

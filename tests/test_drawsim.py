@@ -3,6 +3,7 @@ import math
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import drawsim  # noqa: E402
@@ -26,6 +27,8 @@ CACHE = {c["name"].lower(): c for c in [
     entry("Spectral Procession", "{2/W}{2/W}{2/W}", 6.0, "Sorcery", "W"),
     entry("Thought-Knot Seer", "{3}{C}", 4.0, "Creature — Eldrazi", "C"),
     entry("Fire // Ice", "{1}{R} // {1}{U}", 4.0, "Instant // Instant", "RU"),
+    # Made up, to pin how a split half's mana value counts each symbol.
+    entry("Odd // Even", "{X}{2/W}{G/P}{3}{C}{S} // {U}", 9.0, "Sorcery // Sorcery", "GUW"),
     entry("Kazandu Mammoth", "{1}{G}{G}", 3.0, "Creature — Elephant // Land", "G"),
     entry("Emrakul, the Aeons Torn", "{15}", 15.0, "Legendary Creature — Eldrazi", "C"),
     entry("Boros Guildgate", "", 0.0, "Land — Gate", "RW"),
@@ -35,6 +38,15 @@ CACHE = {c["name"].lower(): c for c in [
 
 def hand(*names):
     return [drawsim.card_info(n, CACHE) for n in names]
+
+
+class Shuffles:
+    """A stand-in rng whose shuffles put the library in the given orders, one per call."""
+    def __init__(self, *orders):
+        self.orders = list(orders)
+
+    def shuffle(self, cards):
+        cards[:] = self.orders.pop(0)
 
 
 class HypergeometricTest(unittest.TestCase):
@@ -83,11 +95,30 @@ class CardInfoTest(unittest.TestCase):
         self.assertEqual(pips("Thought-Knot Seer"), ("C",))
         self.assertEqual(pips("Fire // Ice"), ("R",))  # front face only
 
+    def test_split_card_uses_the_front_half_mana_value(self):
+        # The cache holds a split card's combined mana value (Fire // Ice: 4).
+        self.assertEqual(drawsim.card_info("Fire // Ice", CACHE)["mv"], 2)
+        # {X} 0, {2/W} 2, {G/P} 1, {3} 3, {C} 1, {S} 1
+        self.assertEqual(drawsim.card_info("Odd // Even", CACHE)["mv"], 8)
+        self.assertEqual(drawsim.card_info("Kazandu Mammoth", CACHE)["mv"], 3)
+        result = drawsim.simulate([(17, "Mountain"), (23, "Fire // Ice")], CACHE, games=1000, seed=2)
+        self.assertEqual(result["spells"]["Fire // Ice"]["on_curve"], result["land_drops"][2])
+
     def test_missing_cards_raise_naming_each(self):
         with self.assertRaises(ValueError) as caught:
             drawsim.simulate([(1, "Nope One"), (16, "Forest"), (1, "Nope Two")], CACHE, games=10)
         self.assertIn("Nope One", str(caught.exception))
         self.assertIn("Nope Two", str(caught.exception))
+
+    def test_negative_counts_and_games_raise(self):
+        deck = [(17, "Forest"), (23, "Grizzly Bears")]
+        with self.assertRaisesRegex(ValueError, "Grizzly Bears"):
+            drawsim.simulate([(17, "Forest"), (-1, "Grizzly Bears")], CACHE, games=10)
+        for games in (0, -5):
+            with self.assertRaisesRegex(ValueError, "games"):
+                drawsim.simulate(deck, CACHE, games=games)
+        result = drawsim.simulate(deck + [(0, "Counterspell")], CACHE, games=10)
+        self.assertEqual(result["spells"]["Counterspell"]["copies"], 0)
 
 
 class ColorsMetTest(unittest.TestCase):
@@ -120,6 +151,19 @@ class MulliganTest(unittest.TestCase):
         cards = hand("Forest", "Forest", "Kitchen Finks", "Forest", "Forest", "Grizzly Bears", "Forest")
         self.assertEqual([c["name"] for c in drawsim.bottom(cards, 2)], ["Forest", "Kitchen Finks"])
         self.assertEqual(sum(1 for c in cards if c["land"]), 4)
+
+    def test_rejects_the_seven_and_keeps_six(self):
+        forest, bears, finks = hand("Forest", "Grizzly Bears", "Kitchen Finks")
+        first = [forest] + [bears] * 6 + [forest] * 3 + [finks] + [bears] * 9  # one land in the 7
+        second = [forest, bears, forest, finks, bears, forest, bears] + [forest] + [bears] * 12
+        with mock.patch.object(drawsim, "bottom", wraps=drawsim.bottom) as spy:
+            mulligans, in_play, lands = drawsim.play_game(list(first), Shuffles(first, second), 5, True)
+        kept = spy.call_args.args[0]  # bottom takes cards out of this hand in place
+        self.assertEqual(mulligans, 1)
+        self.assertEqual(len(kept), 6)
+        self.assertEqual(sum(1 for card in kept if card["land"]), 3)
+        self.assertNotIn(finks, kept)  # the highest mana value went to the bottom
+        self.assertEqual(in_play, [0, 1, 2, 3, 4, 4])
 
     def test_mulligans_to_five_and_keeps_it(self):
         for deck, drops in (([(40, "Forest")], 1.0), ([(40, "Grizzly Bears")], 0.0)):
