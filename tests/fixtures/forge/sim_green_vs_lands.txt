@@ -1,0 +1,110 @@
+Error handling registered!
+12:36:08 [INFO ] GuiBase: ##########################################
+12:36:08 [INFO ] GuiBase: APP: Forge v.2.0.16-SNAPSHOT-11.11
+12:36:08 [INFO ] GuiBase: Java: 21.0.12 (Oracle Corporation)
+12:36:08 [INFO ] GuiBase: OS: Windows 11 10.0 amd64
+12:36:08 [INFO ] GuiBase: RAM: 2048 MB max, 24 CPUs
+12:36:08 [INFO ] GuiBase: ##########################################
+Simulation mode
+Ai(1)-Spike-Green vs Ai(2)-Spike-Lands - five games of Constructed
+Mulligan: Ai(2)-Spike-Lands has mulliganed down to 6 cards.
+Mulligan: Ai(2)-Spike-Lands has mulliganed down to 5 cards.
+Mulligan: Ai(2)-Spike-Lands has kept a hand of 5 cards
+Mulligan: Ai(1)-Spike-Green has kept a hand of 7 cards
+Turn: Turn 1 (Ai(2)-Spike-Lands)
+Turn: Turn 2 (Ai(1)-Spike-Green)
+Turn: Turn 9 (Ai(2)-Spike-Lands)
+Turn: Turn 10 (Ai(1)-Spike-Green)
+Phase: Ai(1)-Spike-Green's Untap step
+Phase: Ai(1)-Spike-Green's Upkeep step
+Phase: Ai(1)-Spike-Green's Draw step
+Phase: Ai(1)-Spike-Green's Main phase, precombat
+Land: Ai(1)-Spike-Green played Forest (25)
+Phase: Ai(1)-Spike-Green's Beginning of Combat Step
+Phase: Ai(1)-Spike-Green's Declare Attackers Step
+Combat: Ai(1)-Spike-Green assigned Grizzly Bears (3), Grizzly Bears (1), Llanowar Elves (34) and Llanowar Elves (35) to attack Ai(2)-Spike-Lands.
+Phase: Ai(1)-Spike-Green's Declare Blockers Step
+Combat: Ai(2)-Spike-Lands didn't block Grizzly Bears (3).
+Ai(2)-Spike-Lands didn't block Grizzly Bears (1).
+Ai(2)-Spike-Lands didn't block Llanowar Elves (34).
+Ai(2)-Spike-Lands didn't block Llanowar Elves (35).
+Phase: Ai(1)-Spike-Green's First Strike Damage Step
+Phase: Ai(1)-Spike-Green's Combat Damage Step
+Damage: Grizzly Bears (3) deals 2 combat damage to Ai(2)-Spike-Lands.
+Damage: Grizzly Bears (1) deals 2 combat damage to Ai(2)-Spike-Lands.
+Damage: Llanowar Elves (34) deals 1 combat damage to Ai(2)-Spike-Lands.
+Damage: Llanowar Elves (35) deals 1 combat damage to Ai(2)-Spike-Lands.
+Life: Life: Ai(2)-Spike-Lands 5 > -1
+Player Control: Ai(1)-Spike-Green has restored control over themself
+Player Control: Ai(2)-Spike-Lands has restored control over themself
+Game Outcome: Match Duration 0m : 00s
+Game Outcome: Turn 5
+Game Outcome: Ai(1)-Spike-Green has won because all opponents have lost
+Game Outcome: Ai(2)-Spike-Lands has lost because life total reached 0
+Match Result: Ai(1)-Spike-Green: 1 Ai(2)-Spike-Lands: 0 
+
+Game Result: Game 1 ended in 1719 ms. Ai(1)-Spike-Green has won!
+
+Mulligan: Ai(2)-Spike-Lands has mulliganed down to 6 cards.
+Mulligan: Ai(2)-Spike-Lands has mulliganed down to 5 cards.
+Mulligan: Ai(2)-Spike-Lands has kept a hand of 5 cards
+Mulligan: Ai(1)-Spike-Green has kept a hand of 7 cards
+Turn: Turn 1 (Ai(2)-Spike-Lands)
+Turn: Turn 2 (Ai(1)-Spike-Green)
+Turn: Turn 11 (Ai(2)-Spike-Lands)
+Turn: Turn 12 (Ai(1)-Spike-Green)
+Game Outcome: Match Duration 0m : 00s
+Game Outcome: Turn 6
+Game Outcome: Ai(1)-Spike-Green has won because all opponents have lost
+Game Outcome: Ai(2)-Spike-Lands has lost because life total reached 0
+Match Result: Ai(1)-Spike-Green: 2 Ai(2)-Spike-Lands: 0 
+
+Game Result: Game 2 ended in 906 ms. Ai(1)-Spike-Green has won!
+
+Mulligan: Ai(2)-Spike-Lands has mulliganed down to 6 cards.
+Mulligan: Ai(2)-Spike-Lands has mulliganed down to 5 cards.
+Mulligan: Ai(2)-Spike-Lands has kept a hand of 5 cards
+Mulligan: Ai(1)-Spike-Green has kept a hand of 7 cards
+Turn: Turn 1 (Ai(2)-Spike-Lands)
+Turn: Turn 2 (Ai(1)-Spike-Green)
+Turn: Turn 11 (Ai(2)-Spike-Lands)
+Turn: Turn 12 (Ai(1)-Spike-Green)
+Game Outcome: Match Duration 0m : 00s
+Game Outcome: Turn 6
+Game Outcome: Ai(1)-Spike-Green has won because all opponents have lost
+Game Outcome: Ai(2)-Spike-Lands has lost because life total reached 0
+Match Result: Ai(1)-Spike-Green: 3 Ai(2)-Spike-Lands: 0 
+
+Game Result: Game 3 ended in 821 ms. Ai(1)-Spike-Green has won!
+
+Mulligan: Ai(2)-Spike-Lands has mulliganed down to 6 cards.
+Mulligan: Ai(2)-Spike-Lands has mulliganed down to 5 cards.
+Mulligan: Ai(2)-Spike-Lands has kept a hand of 5 cards
+Mulligan: Ai(1)-Spike-Green has kept a hand of 7 cards
+Turn: Turn 1 (Ai(2)-Spike-Lands)
+Turn: Turn 2 (Ai(1)-Spike-Green)
+Turn: Turn 11 (Ai(2)-Spike-Lands)
+Turn: Turn 12 (Ai(1)-Spike-Green)
+Game Outcome: Match Duration 0m : 00s
+Game Outcome: Turn 6
+Game Outcome: Ai(1)-Spike-Green has won because all opponents have lost
+Game Outcome: Ai(2)-Spike-Lands has lost because life total reached 0
+Match Result: Ai(1)-Spike-Green: 4 Ai(2)-Spike-Lands: 0 
+
+Game Result: Game 4 ended in 733 ms. Ai(1)-Spike-Green has won!
+
+Mulligan: Ai(2)-Spike-Lands has mulliganed down to 6 cards.
+Mulligan: Ai(2)-Spike-Lands has mulliganed down to 5 cards.
+Mulligan: Ai(2)-Spike-Lands has kept a hand of 5 cards
+Mulligan: Ai(1)-Spike-Green has kept a hand of 7 cards
+Turn: Turn 1 (Ai(2)-Spike-Lands)
+Turn: Turn 2 (Ai(1)-Spike-Green)
+Turn: Turn 11 (Ai(2)-Spike-Lands)
+Turn: Turn 12 (Ai(1)-Spike-Green)
+Game Outcome: Match Duration 0m : 00s
+Game Outcome: Turn 6
+Game Outcome: Ai(1)-Spike-Green has won because all opponents have lost
+Game Outcome: Ai(2)-Spike-Lands has lost because life total reached 0
+Match Result: Ai(1)-Spike-Green: 5 Ai(2)-Spike-Lands: 0 
+
+Game Result: Game 5 ended in 676 ms. Ai(1)-Spike-Green has won!
