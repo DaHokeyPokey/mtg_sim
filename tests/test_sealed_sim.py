@@ -1,6 +1,7 @@
 """Characterization tests: they pin how sealed_sim.py behaves today, before any refactor."""
 import argparse
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -237,6 +238,66 @@ class ParseLogTest(unittest.TestCase):
 
     def test_no_results(self):
         self.assertEqual(sealed_sim.parse_log("Exception in thread main"), ({1: 0, 2: 0}, 0))
+
+
+def game_results(n):
+    return "".join(f"Game Result: Game {g} ended in 10 ms. Ai(1)-Me1 has won!\n" for g in range(1, n + 1))
+
+
+class RunBatchResumeTest(TempDirTest):
+    """Re-running sim reuses a batch log only if it matches this batch and has every game."""
+    GAMES = 4
+
+    def setUp(self):
+        super().setUp()
+        self.decks = self.dir / "decks"
+        self.decks.mkdir()
+        for name in ("me1.dck", "opp1.dck"):
+            (self.decks / name).write_text(f"[metadata]\nName={name}\n[Main]\n40 Forest\n", encoding="utf-8")
+        self.job = {"i": 0, "j": 0, "games": self.GAMES, "me_seat": 1,
+                    "first": "me1.dck", "second": "opp1.dck", "log": self.dir / "m1_o1_b001.log"}
+
+    def run_batch(self, results=GAMES, game_timeout=None):
+        """Run the batch against a fake Forge that reports `results` games; return its calls."""
+        calls = []
+
+        def fake_forge(cmd, **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout=game_results(results), stderr="")
+        args = argparse.Namespace(fresh=False, format="constructed", game_timeout=game_timeout)
+        with mock.patch.object(sealed_sim.subprocess, "run", fake_forge):
+            sealed_sim.run_batch(self.job, ["forge"], self.dir, self.decks, args)
+        return calls
+
+    def test_matching_complete_log_is_reused(self):
+        self.assertEqual(len(self.run_batch()), 1)
+        first, command = self.job["log"].read_text(encoding="utf-8").splitlines()[:2]
+        self.assertRegex(first, r"^fingerprint: [0-9a-f]{64}$")
+        self.assertTrue(command.startswith("forge sim -D "), command)
+        self.assertEqual(self.run_batch(), [])
+
+    def test_changed_deck_runs_again(self):
+        self.run_batch()
+        (self.decks / "opp1.dck").write_text("[metadata]\nName=opp1\n[Main]\n40 Island\n", encoding="utf-8")
+        self.assertEqual(len(self.run_batch()), 1)
+
+    def test_changed_forge_command_runs_again(self):
+        self.run_batch()
+        self.assertEqual(len(self.run_batch(game_timeout=60)), 1)
+
+    def test_short_batch_runs_again(self):
+        self.run_batch(results=self.GAMES - 1)
+        self.assertEqual(len(self.run_batch()), 1)
+
+    def test_old_log_without_fingerprint_runs_again(self):
+        self.job["log"].write_text("forge sim -D decks -d me1.dck opp1.dck -n 4 -f constructed -q\n\n"
+                                   + game_results(self.GAMES), encoding="utf-8")
+        self.assertEqual(len(self.run_batch()), 1)
+
+    def test_missing_deck_still_runs_forge(self):
+        # Forge reports the missing deck, so sim still ends with its usual error message.
+        (self.decks / "opp1.dck").unlink()
+        self.assertEqual(len(self.run_batch()), 1)
 
 
 class WilsonTest(unittest.TestCase):
