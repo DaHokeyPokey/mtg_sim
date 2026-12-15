@@ -362,7 +362,7 @@ class NetworkErrorTest(unittest.TestCase):
 
 
 class ChatCallTest(unittest.TestCase):
-    """Deck building sends the same request as before; a chat turn sends its own prompt and no tools."""
+    """Deck building offers the strict submit_decks tool; a chat turn sends its own prompt and no tools."""
     KEY = "sk-ant-dummy-chat-key"
     HEADERS = {"x-api-key": KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"}
 
@@ -384,13 +384,38 @@ class ChatCallTest(unittest.TestCase):
             raise self.errors.pop(0)
         return self.reply
 
-    def test_deck_building_sends_the_same_request_as_before(self):
+    def test_deck_building_offers_strict_submit_decks_with_tool_choice_auto(self):
+        # The default model rejects a forced tool_choice ("tool" or "any") with a 400.
         messages = [{"role": "user", "content": "Build the decks."}]
         sealed_sim.call_claude(messages, "model", self.KEY)
+        tool = {"name": "submit_decks", "description": sealed_sim.SUBMIT_TOOL["description"], "strict": True,
+                "input_schema": sealed_sim.SUBMIT_TOOL["input_schema"]}
         expected = {"model": "model", "max_tokens": 16000, "system": sealed_sim.SYSTEM_PROMPT,
-                    "tools": [sealed_sim.SUBMIT_TOOL],
-                    "tool_choice": {"type": "tool", "name": "submit_decks"}, "messages": messages}
+                    "tools": [tool], "tool_choice": {"type": "auto"}, "messages": messages}
         self.assertEqual(self.calls, [(sealed_sim.ANTHROPIC_URL, json.dumps(expected), self.HEADERS, 600)])
+
+    def test_submit_decks_schema_meets_the_strict_tool_rules(self):
+        # Strict tool use rejects these keywords; "strict" belongs on the tool, never in its schema.
+        unsupported = {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+                       "minLength", "maxLength", "maxItems", "uniqueItems", "oneOf", "not", "strict"}
+        objects = []
+
+        def walk(node):
+            if isinstance(node, list):
+                for item in node:
+                    walk(item)
+            elif isinstance(node, dict):
+                self.assertFalse(unsupported & node.keys(), node)
+                self.assertIn(node.get("minItems", 0), (0, 1), node)
+                self.assertIs(node.get("additionalProperties", False), False, node)
+                if node.get("type") == "object":
+                    objects.append(node)
+                    self.assertIn("additionalProperties", node)
+                for value in node.values():
+                    walk(value)
+
+        walk(sealed_sim.SUBMIT_TOOL["input_schema"])
+        self.assertEqual(len(objects), 5)  # the input, then a deck and its card entries, for each side
 
     def test_none_leaves_tools_or_tool_choice_out_of_the_request(self):
         messages = [{"role": "user", "content": "hi"}]
@@ -406,7 +431,7 @@ class ChatCallTest(unittest.TestCase):
 
     def test_custom_tools_and_tool_choice_reach_the_request(self):
         tool = {"name": "take_note", "description": "Save a note.", "input_schema": {"type": "object"}}
-        choice = {"type": "auto"}
+        choice = {"type": "none"}  # not the default, so it proves a custom choice reaches the request
         sealed_sim.call_claude([{"role": "user", "content": "hi"}], "model", self.KEY, system="S",
                                tools=[tool], tool_choice=choice)
         body = json.loads(self.calls[0][1])
@@ -496,6 +521,58 @@ class ChatCallTest(unittest.TestCase):
         plan["analysis"] = f"{long_word}\nBuilt for player@example.invalid today"
         prompt = sealed_sim.chat_system_prompt(POOL, POOL, plan)
         self.assertIn(f"=== ANALYSIS ===\n{long_word}\nBuilt for [removed] today\n", prompt)
+
+
+class DeckBuildingCliTest(TempDirTest):
+    """build through main(): a reply without decks, and the schema --manual writes into prompt.md."""
+    KEY = "sk-ant-dummy-build-key"
+
+    def setUp(self):
+        super().setUp()
+        self.calls, self.out, self.err = [], io.StringIO(), io.StringIO()
+        # Horta is cached and basics are never looked up, so Scryfall is not needed.
+        (self.dir / "run").mkdir()
+        (self.dir / "run" / "card_cache.json").write_text(
+            json.dumps({"by_id": {}, "by_name": {"horta": HORTA}}), encoding="utf-8")
+        self.pool = self.write("pool.txt", "2 Horta\n8 Forest\n")
+        for p in (mock.patch.object(sealed_sim, "http_json", self.fake_http_json),
+                  mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": self.KEY}),
+                  mock.patch.object(sys, "stdout", self.out),
+                  mock.patch.object(sys, "stderr", self.err)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def fake_http_json(self, url, payload=None, headers=None, timeout=60):
+        self.assertEqual(url, sealed_sim.ANTHROPIC_URL)
+        self.calls.append((payload, headers))
+        return self.reply
+
+    def run_build(self, *extra):
+        argv = ["sealed_sim.py", "build", "--mine", str(self.pool), "--opp", str(self.pool),
+                "--out", str(self.dir / "run"), *extra]
+        with mock.patch.object(sys, "argv", argv):
+            sealed_sim.main()
+
+    def test_a_reply_without_submit_decks_ends_in_sim_error_and_never_shows_the_key(self):
+        # With tool_choice auto, Claude may answer in text only.
+        self.reply = {"content": [{"type": "text", "text": "Here are my thoughts."}], "stop_reason": "end_turn",
+                      "usage": {"input_tokens": 10, "output_tokens": 5}}
+        with self.assertRaises(SystemExit) as cm:
+            self.run_build()
+        self.assertEqual(cm.exception.code, "Claude's reply did not contain decks:\n" + json.dumps(self.reply))
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][1]["x-api-key"], self.KEY)  # the key goes in the header only
+        written = "".join(p.read_text(encoding="utf-8") for p in self.dir.rglob("*") if p.is_file())
+        self.assertNotIn(self.KEY, json.dumps(self.calls[0][0]) + cm.exception.code
+                         + self.out.getvalue() + self.err.getvalue() + written)
+
+    def test_manual_prompt_shows_the_strict_schema_but_not_the_strict_flag(self):
+        self.run_build("--manual")
+        text = (self.dir / "run" / "prompt.md").read_text(encoding="utf-8")
+        self.assertIn(json.dumps(sealed_sim.SUBMIT_TOOL["input_schema"], indent=1), text)
+        self.assertEqual(text.count('"additionalProperties": false'), 5)
+        self.assertNotIn('"strict"', text)
+        self.assertEqual(self.calls, [])
 
 
 class SlimCardTest(unittest.TestCase):
