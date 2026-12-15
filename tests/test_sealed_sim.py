@@ -490,6 +490,13 @@ class ChatCallTest(unittest.TestCase):
                      "1x Card from [removed] |"):
             self.assertIn(text, sent)
 
+    def test_chat_prompt_keeps_long_words_and_the_spacing_around_a_removed_one(self):
+        long_word = "x" * 50_000  # an unanchored "@" pattern takes quadratic time on this
+        plan = self.chat_plan()
+        plan["analysis"] = f"{long_word}\nBuilt for player@example.invalid today"
+        prompt = sealed_sim.chat_system_prompt(POOL, POOL, plan)
+        self.assertIn(f"=== ANALYSIS ===\n{long_word}\nBuilt for [removed] today\n", prompt)
+
 
 class SlimCardTest(unittest.TestCase):
     def test_single_faced_card(self):

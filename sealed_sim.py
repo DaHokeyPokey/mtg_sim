@@ -347,7 +347,8 @@ def chat_system_prompt(my_pool, opp_pool, plan):
         for d in plan[side]:
             odds = f" - likelihood {d['likelihood']:.0%}" if side == "theirs" else ""
             parts += ["", f"## {d['label']} ({d.get('colors', '')}){odds}", d.get("plan", "")]
-    return re.sub(r"\S*@\S*", "[removed]", "\n".join(parts))
+    # Anchored at word starts: unanchored, a long word without "@" takes quadratic time.
+    return re.sub(r"(?<!\S)\S*@\S*", "[removed]", "\n".join(parts))
 
 
 def chat_turn(history, system_text, model, api_key):
