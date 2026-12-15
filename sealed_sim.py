@@ -495,6 +495,10 @@ def has_every_game(text, games):
 
 # Held while a Forge process starts and while a stopping run ends them, so none is missed.
 _LAUNCH_LOCK = threading.Lock()
+# How often a wait wakes to check whether the run is stopping (short waits also let Ctrl+C in on Windows).
+_POLL_SECS = 0.5
+# After killing Forge, how long to wait for the rest of its output (a wrapper's leftover Java can hold the pipes).
+_DRAIN_SECS = 10
 
 
 def run_batch(job, base_cmd, cwd, deck_dir, args, stopped, live):
@@ -523,15 +527,29 @@ def run_batch(job, base_cmd, cwd, deck_dir, args, stopped, live):
         proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True, errors="replace")
         live.append(proc)
-    try:
-        stdout, stderr = proc.communicate(timeout=job["games"] * (args.game_timeout or 300) + 600)
-        text = (stdout or "") + "\n--- stderr ---\n" + (stderr or "")
-    except subprocess.TimeoutExpired:
+    deadline = start + job["games"] * (args.game_timeout or 300) + 600
+    killed = False
+    while True:
+        try:
+            stdout, stderr = proc.communicate(timeout=_POLL_SECS)  # retrying after a timeout loses no output
+            break
+        except subprocess.TimeoutExpired:
+            if stopped() or time.time() > deadline:
+                killed = True
+                break
+    if killed:
         proc.kill()
-        stdout, _ = proc.communicate()
-        text = f"{stdout or ''}\n--- batch timed out ---"
+        proc.wait()
+        try:
+            stdout, stderr = proc.communicate(timeout=_DRAIN_SECS)
+        except subprocess.TimeoutExpired as exc:
+            # Something else still holds the pipes: keep what was read (raw bytes on POSIX, none on Windows).
+            stdout, stderr = (exc.stdout or b"").decode(errors="replace"), (exc.stderr or b"").decode(errors="replace")
+    with _LAUNCH_LOCK:
+        live.remove(proc)
     if stopped():
         return None  # it may have been killed part-way, so write no log a resume could reuse
+    text = (stdout or "") + "\n--- stderr ---\n" + (stderr or "") + ("\n--- batch timed out ---" if killed else "")
     log_path.write_text((fingerprint or "fingerprint: unavailable") + "\n" + " ".join(cmd) + "\n\n" + text,
                         encoding="utf-8")
     wins, draws = parse_log(text)
@@ -545,7 +563,8 @@ def run_sim(plan, pairs, args, progress=None, cancel=None):
     progress(done_games, total_games, job, cached, eta_secs) is called after each finished batch.
     Setting the cancel event stops the run: no new batch starts and the Forge processes it started
     are killed; finished batch logs stay for a resume. Any error or Ctrl+C stops it the same way.
-    Returns the stats for report(), or None if cancelled.
+    Returns the stats for report(), or None if cancelled. report() expects stats for every pair in
+    the plan: a pair left out shows as 0 games.
     """
     out_dir = Path(args.out)
     deck_dir, log_dir = out_dir / "decks", out_dir / "logs"
@@ -585,7 +604,7 @@ def run_sim(plan, pairs, args, progress=None, cancel=None):
                        for job in batch_jobs}
             while pending and not cancel.is_set():
                 # Short waits keep the main thread able to receive Ctrl+C on Windows.
-                done, pending = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
+                done, pending = wait(pending, timeout=_POLL_SECS, return_when=FIRST_COMPLETED)
                 for fut in done:
                     result = fut.result()
                     if result is not None:

@@ -64,6 +64,6 @@ python sealed_sim.py sim --forge <path to Forge jar> --games 1000
 
 ## If something goes wrong
 
-- **"Forge did not report a game result"**: the script runs one test game for each matchup first and shows Forge's output for the matchup that failed. The usual causes are a wrong path, Java older than 17, or a card your Forge version doesn't have yet (update Forge).
+- **"Forge did not report a game result"**: the script runs one test game for each matchup first (again on every resume) and shows Forge's output for the matchup that failed. The usual causes are a wrong path, Java older than 17, or a card your Forge version doesn't have yet (update Forge).
 - **Many games with "no result"**: some games hit the time limit. Try `--game-timeout 600`.
 - **Deck problems after `import`**: paste the listed problems back into the chat and ask Claude to fix the JSON.
