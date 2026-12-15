@@ -16,6 +16,7 @@ Only the Python standard library is used. Needs Python 3.9+, and Java for Forge.
 import argparse
 import csv
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -95,10 +96,21 @@ def http_json(url, payload=None, headers=None, timeout=60):
 
 
 def net_error(err):
-    """(reason, timed_out) for a network error that isn't an HTTP error. Never the request itself."""
+    """(reason, billed) for a network error that isn't an HTTP error. Never the request itself.
+    billed says how a call that was probably billed failed: "timed out", "was cut off" or ""."""
+    if isinstance(err, http.client.IncompleteRead):
+        return "reply cut off", "was cut off"  # never err.partial: it's part of the reply
     cause = err.reason if isinstance(err, urllib.error.URLError) else err
     # socket.timeout is its own OSError on Python 3.9 and TimeoutError from 3.10.
-    return str(cause), isinstance(cause, (socket.timeout, TimeoutError))
+    return str(cause), "timed out" if isinstance(cause, (socket.timeout, TimeoutError)) else ""
+
+
+def error_detail(err, limit):
+    """The start of an HTTP error's body; "" when reading it fails too."""
+    try:
+        return err.read().decode(errors="replace")[:limit]
+    except (OSError, http.client.IncompleteRead):
+        return ""
 
 
 def slim_card(card):
@@ -156,8 +168,8 @@ def fetch_card_data(entries, cache_path):
                                   "Content-Type": "application/json"})
                 break
             except urllib.error.HTTPError as err:
-                raise SimError(f"Scryfall error {err.code}: {err.read().decode(errors='replace')[:300]}")
-            except OSError as err:  # dropped connection, DNS failure or timeout
+                raise SimError(f"Scryfall error {err.code}: {error_detail(err, 300)}")
+            except (OSError, http.client.IncompleteRead) as err:  # dropped, DNS, timeout or cut-off reply
                 reason, _ = net_error(err)
                 if attempt:
                     raise SimError(f"Couldn't reach Scryfall ({reason}); check your connection and try again.")
@@ -283,25 +295,26 @@ def call_claude(messages, model, api_key, max_tokens=16000):
     }
     headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01",
                "content-type": "application/json"}
-    timed_out = False
+    billed = ""  # how the one retried, probably billed call failed
     for attempt in range(5):
         try:
             return http_json(ANTHROPIC_URL, body, headers, timeout=600)
         except urllib.error.HTTPError as err:
-            detail = err.read().decode(errors="replace")[:500]
+            detail = error_detail(err, 500)
             if err.code in (429, 500, 502, 503, 529) and attempt < 4:
                 wait = 10 * (attempt + 1)
                 print(f"  API busy ({err.code}), retrying in {wait}s...")
                 time.sleep(wait)
                 continue
             raise SimError(f"Claude API error {err.code}: {detail}")
-        except OSError as err:  # dropped connection, DNS failure or timeout
-            reason, timeout = net_error(err)
-            if timeout:
-                # Retry a timeout only once: a timed-out 10-minute call may still be billed.
-                if timed_out:
-                    raise SimError("Claude didn't answer within 10 minutes (twice); try again later.")
-                timed_out = True
+        except (OSError, http.client.IncompleteRead) as err:  # dropped, DNS, timeout or cut-off reply
+            reason, failed = net_error(err)
+            if failed:
+                # Retry a timeout or cut-off reply only once, together: those calls are probably billed.
+                if billed:
+                    raise SimError(f"Claude API request {failed} twice; try again later." if billed == failed
+                                   else f"Claude API request {billed}, then {failed}; try again later.")
+                billed = failed
             if attempt == 4:
                 raise SimError(f"Couldn't reach the Claude API ({reason}); check your connection and try again.")
             wait = 10 * (attempt + 1)

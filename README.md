@@ -54,6 +54,11 @@ python sealed_sim.py sim --forge <path to Forge jar> --games 1000
 
 | Option | Default | Meaning |
 |---|---|---|
+| `--mine` | | `build` and `all`, required: your pool (CSV export or text list) |
+| `--opp` | | `build` and `all`, required: the opponent's pool (CSV export or text list) |
+| `--manual` | off | `build` only (`all` rejects it): skip the API and write `prompt.md` to paste into a Claude chat; load the reply with `import` |
+| `--reply` | | `import`, required: the file holding the JSON reply from the Claude chat |
+| `--forge` | | `sim` and `all`, required: path to Forge's `forge-gui-desktop-...-jar-with-dependencies.jar` (or `forge.exe`) |
 | `--games` | 1000 | Games per matchup |
 | `--workers` | 2 | Forge processes at once. Each uses about 2 GB of memory; raise it if your PC has spare cores and RAM |
 | `--batch` | 50 | Games per Forge launch. Seats alternate between batches so neither deck always goes first |
