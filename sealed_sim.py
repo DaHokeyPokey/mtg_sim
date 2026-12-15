@@ -11,7 +11,7 @@ sealed_sim.py - Predict sealed decks with Claude, then test them in Forge.
           simulator and print a win-rate table.
   all     build, then sim.
 
-Only the Python standard library is used. Needs Python 3.9+, and Java for Forge.
+Only the Python standard library is used. Needs Python 3.15+, and Java for Forge.
 """
 import argparse
 import csv
@@ -22,7 +22,6 @@ import math
 import os
 import re
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -103,8 +102,7 @@ def net_error(err):
     if isinstance(err, http.client.IncompleteRead):
         return "reply cut off", "was cut off"  # never err.partial: it's part of the reply
     cause = err.reason if isinstance(err, urllib.error.URLError) else err
-    # socket.timeout is its own OSError on Python 3.9 and TimeoutError from 3.10.
-    return str(cause), "timed out" if isinstance(cause, (socket.timeout, TimeoutError)) else ""
+    return str(cause), "timed out" if isinstance(cause, TimeoutError) else ""
 
 
 def error_detail(err, limit):

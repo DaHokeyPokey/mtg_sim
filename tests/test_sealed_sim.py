@@ -241,8 +241,7 @@ class NetworkErrorTest(unittest.TestCase):
         self.assertNotIn(self.KEY, str(cm.exception) + self.out.getvalue())
 
     def test_claude_retries_a_timeout_only_once(self):
-        timeouts = [socket.timeout("timed out"), TimeoutError("timed out"),
-                    urllib.error.URLError(socket.timeout("timed out"))]
+        timeouts = [TimeoutError("timed out"), urllib.error.URLError(TimeoutError("timed out"))]
         for i, timeout in enumerate(timeouts):
             with self.subTest(i):
                 self.network_errors([timeout] * 5)
@@ -292,7 +291,7 @@ class NetworkErrorTest(unittest.TestCase):
         # Both calls were probably billed, so together they get one retry.
         cases = (([TimeoutError("timed out"), CutOffReply()], 2,
                   "Claude API request timed out, then was cut off; try again later."),
-                 ([CutOffReply(), socket.timeout("timed out")], 2,
+                 ([CutOffReply(), TimeoutError("timed out")], 2,
                   "Claude API request was cut off, then timed out; try again later."),
                  ([CutOffReply(), ConnectionResetError("reset"), CutOffReply()], 3,
                   "Claude API request was cut off twice; try again later."))
@@ -306,7 +305,7 @@ class NetworkErrorTest(unittest.TestCase):
                 self.assertNotIn("half of a reply", self.out.getvalue())
 
     def test_scryfall_retries_once_after_5s(self):
-        self.network_errors([socket.timeout("timed out")])
+        self.network_errors([TimeoutError("timed out")])
         self.scryfall()
         self.assertEqual(len(self.calls), 2)
         self.assertEqual(self.sleeps[0], 5)
@@ -342,7 +341,7 @@ class NetworkErrorTest(unittest.TestCase):
         # With a body the message is "... error 400: <body>" (see the test above).
         for call, url, message in ((self.claude, sealed_sim.ANTHROPIC_URL, "Claude API error 400"),
                                    (self.scryfall, sealed_sim.SCRYFALL_COLLECTION, "Scryfall error 400")):
-            for body in (io.BytesIO(b""), BrokenBody(socket.timeout("timed out")),
+            for body in (io.BytesIO(b""), BrokenBody(TimeoutError("timed out")),
                          BrokenBody(ConnectionResetError("reset")),
                          BrokenBody(http.client.IncompleteRead(b"partial"))):
                 with self.subTest(message, body=getattr(body, "error", "empty")):
