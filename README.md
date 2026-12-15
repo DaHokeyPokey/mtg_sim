@@ -57,6 +57,9 @@ python sealed_sim.py sim --forge <path to Forge jar> --games 1000
 | `--games` | 1000 | Games per matchup |
 | `--workers` | 2 | Forge processes at once. Each uses about 2 GB of memory; raise it if your PC has spare cores and RAM |
 | `--batch` | 50 | Games per Forge launch. Seats alternate between batches so neither deck always goes first |
+| `--format` | constructed | Forge game type passed to `-f`; `sealed` also exists |
+| `--game-timeout` | 300 | Forge's per-game time limit passed to `-c` |
+| `--java-mem` | 2g | Java heap per Forge process |
 | `--model` | claude-opus-5-5 | Use `claude-sonnet-5-5` for a cheaper build step |
 | `--notes` | | Extra context for Claude, e.g. `--notes "they played mono-red last week"` |
 | `--out` | run | Output folder. Use a new one per opponent |

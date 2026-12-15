@@ -20,6 +20,7 @@ import json
 import math
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -93,6 +94,13 @@ def http_json(url, payload=None, headers=None, timeout=60):
         return json.loads(resp.read().decode("utf-8"))
 
 
+def net_error(err):
+    """(reason, timed_out) for a network error that isn't an HTTP error. Never the request itself."""
+    cause = err.reason if isinstance(err, urllib.error.URLError) else err
+    # socket.timeout is its own OSError on Python 3.9 and TimeoutError from 3.10.
+    return str(cause), isinstance(cause, (socket.timeout, TimeoutError))
+
+
 def slim_card(card):
     faces = card.get("card_faces") or [card]
     text = " // ".join(f.get("oracle_text", "") for f in faces).replace("\n", " / ")
@@ -141,12 +149,20 @@ def fetch_card_data(entries, cache_path):
             else:
                 ids.append({"name": e["name"]})
         print(f"  Scryfall: looking up {len(ids)} cards...")
-        try:
-            resp = http_json(SCRYFALL_COLLECTION, {"identifiers": ids},
-                             {"User-Agent": USER_AGENT, "Accept": "application/json",
-                              "Content-Type": "application/json"})
-        except urllib.error.HTTPError as err:
-            raise SimError(f"Scryfall error {err.code}: {err.read().decode(errors='replace')[:300]}")
+        for attempt in range(2):
+            try:
+                resp = http_json(SCRYFALL_COLLECTION, {"identifiers": ids},
+                                 {"User-Agent": USER_AGENT, "Accept": "application/json",
+                                  "Content-Type": "application/json"})
+                break
+            except urllib.error.HTTPError as err:
+                raise SimError(f"Scryfall error {err.code}: {err.read().decode(errors='replace')[:300]}")
+            except OSError as err:  # dropped connection, DNS failure or timeout
+                reason, _ = net_error(err)
+                if attempt:
+                    raise SimError(f"Couldn't reach Scryfall ({reason}); check your connection and try again.")
+                print(f"  Network error ({reason}), retrying in 5s...")
+                time.sleep(5)
         for card in resp.get("data", []):
             s = slim_card(card)
             cache["by_id"][card["id"]] = s
@@ -267,6 +283,7 @@ def call_claude(messages, model, api_key, max_tokens=16000):
     }
     headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01",
                "content-type": "application/json"}
+    timed_out = False
     for attempt in range(5):
         try:
             return http_json(ANTHROPIC_URL, body, headers, timeout=600)
@@ -278,6 +295,18 @@ def call_claude(messages, model, api_key, max_tokens=16000):
                 time.sleep(wait)
                 continue
             raise SimError(f"Claude API error {err.code}: {detail}")
+        except OSError as err:  # dropped connection, DNS failure or timeout
+            reason, timeout = net_error(err)
+            if timeout:
+                # Retry a timeout only once: a timed-out 10-minute call may still be billed.
+                if timed_out:
+                    raise SimError("Claude didn't answer within 10 minutes (twice); try again later.")
+                timed_out = True
+            if attempt == 4:
+                raise SimError(f"Couldn't reach the Claude API ({reason}); check your connection and try again.")
+            wait = 10 * (attempt + 1)
+            print(f"  Network error ({reason}), retrying in {wait}s...")
+            time.sleep(wait)
     raise SimError("Claude API kept failing; try again later.")
 
 
@@ -434,6 +463,8 @@ def cmd_build(args):
 
 def cmd_import(args):
     out_dir = Path(args.out)
+    if not (out_dir / "pools.json").exists():
+        raise SimError(f"No pools.json in {args.out}; run build --manual first.")
     pools = json.loads((out_dir / "pools.json").read_text(encoding="utf-8"))
     raw = Path(args.reply).read_text(encoding="utf-8")
     m = re.search(r"\{.*\}", raw, re.S)  # tolerate ```json fences and surrounding text
@@ -716,6 +747,14 @@ def report(plan, stats, out_dir):
     print(f"\nSaved {out_dir / 'results.txt'} and {out_dir / 'results.csv'}")
 
 
+def positive_int(text):
+    """argparse type for counts that must be at least 1."""
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="command", required=True)
@@ -731,9 +770,9 @@ def main():
     def add_sim_args(p):
         p.add_argument("--forge", required=True,
                        help="path to Forge's forge-gui-desktop-...-jar-with-dependencies.jar (or forge.exe)")
-        p.add_argument("--games", type=int, default=1000, help="games per matchup (default 1000)")
-        p.add_argument("--batch", type=int, default=50, help="games per Forge launch (default 50)")
-        p.add_argument("--workers", type=int, default=2, help="Forge processes at once (default 2)")
+        p.add_argument("--games", type=positive_int, default=1000, help="games per matchup (default 1000)")
+        p.add_argument("--batch", type=positive_int, default=50, help="games per Forge launch (default 50)")
+        p.add_argument("--workers", type=positive_int, default=2, help="Forge processes at once (default 2)")
         p.add_argument("--format", default="constructed",
                        help="Forge game type passed to -f (default constructed; 'sealed' also exists)")
         p.add_argument("--game-timeout", type=int, default=300,
