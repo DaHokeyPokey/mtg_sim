@@ -310,8 +310,12 @@ class RunBatchResumeTest(TempDirTest):
             with self.subTest(name):
                 self.run_batch()
                 self.rewrite_results(results)
-                self.assertEqual(len(self.run_batch()), 1)
+                calls = self.run_batch()
+                self.assertEqual(len(calls), 1)
                 self.assertFalse(self.result[4], "run_batch reported a cache hit")
+                # The whole batch runs again, not just the missing games.
+                cmd = calls[0]
+                self.assertEqual(cmd[cmd.index("-n") + 1], str(self.GAMES))
 
     def test_fresh_ignores_a_matching_log(self):
         self.run_batch()
