@@ -41,14 +41,24 @@ python sealed_sim.py import --reply reply.json
 python sealed_sim.py sim --forge <path to Forge jar> --games 1000
 ```
 
+**Goldfish** (how fast each of your decks wins on its own, after build or import):
+
+```
+python sealed_sim.py goldfish --forge <path to Forge jar> --games 200
+```
+
+It writes `decks/goldfish.dck` (40 Plains that do nothing) and plays each of your decks in `plan.json` against it in Forge. `goldfish.txt` and `goldfish.csv` show, on the play and on the draw, the median Forge round in which your deck won, the middle half of its winning rounds (the quartiles) and how many wins came in each round. The round is Forge's game turn (`Game Outcome: Turn N`): usually your deck's Nth turn, but on the draw your deck can win in round N after only N-1 turns of its own, if the goldfish loses during its own turn (e.g. by running out of cards). Games your deck didn't win (a loss, e.g. running out of cards, or a draw) are counted on the same line; games with no result or no logged first player are counted on neither side. A deck that wins consistently is usually on the draw after game 1, because Forge has the previous game's loser play first. `--batch 1` starts a new match for each game, which reduces that skew but doesn't force an even split, and each game then waits about 15 s for Forge to start. `sim` and its results are unchanged.
+
 ## Output (in the `run` folder)
 
 | File | What it is |
 |---|---|
 | `decks.md` | Every deck with its game plan and, for the opponent, how likely Claude thinks it is |
 | `decks/*.dck` | The Forge deck files |
-| `results.txt` / `results.csv` | Your win % in each matchup: the headline is the 50/50 blend of your win % on the play and on the draw, with a 95% range. Below it: on the play and on the draw, each with its range and game count, and all games together. If one side has no games, the headline is the all-games % instead, marked as such. Plus one number weighted by how likely each opponent deck is. `results.csv` adds the play, draw and blend columns after the existing ones |
-| `logs/` | Forge's per-game lines for every batch (who played first, how long the game ran, who won), plus the end of Forge's output for a batch that's missing results |
+| `results.txt` / `results.csv` | Your win % in each matchup: the headline is the 50/50 blend of your win % on the play and on the draw, with a 95% range. Below it: on the play and on the draw, each with its range and game count, and all games together. If one side has no games, the headline is the all-games % instead, marked as such; that fallback needs at least one decided game, and a matchup with none shows n/a. Plus one number weighted by how likely each opponent deck is; it's n/a while any opponent deck with a likelihood above 0 has no decided games. `results.csv` adds the play, draw and blend columns after the existing ones |
+| `decks/goldfish.dck` | `goldfish` only: 40 Plains, the do-nothing deck your decks play against |
+| `goldfish.txt` / `goldfish.csv` | `goldfish` only: for each of your decks, on the play and on the draw: games, wins, games not won, the median winning Forge round, the middle half (quartiles) and wins per round. `goldfish.csv` has one row per deck and side, with the columns `my_deck`, `side`, `games`, `wins`, `not_won`, `median_turns`, `q1_turns`, `q3_turns` and `turn_counts` (wins per round, like `5:12 6:30 7:8`); those last four are empty when no win has a logged round. `turn_counts` can add up to fewer than `wins`: a win with no logged round counts as a win, and `goldfish.txt` notes it on its line |
+| `logs/` | Forge's per-game lines for every batch (who played first, how long the game ran, who won), plus the end of Forge's output for a batch that's missing results. `goldfish` names its logs `goldfish_*`, so they never mix with `sim`'s |
 
 ## Useful options
 
@@ -58,17 +68,17 @@ python sealed_sim.py sim --forge <path to Forge jar> --games 1000
 | `--opp` | | `build` and `all`, required: the opponent's pool (CSV export or text list) |
 | `--manual` | off | `build` only (`all` rejects it): skip the Claude API (card text still comes from Scryfall) and write `prompt.md` to paste into a Claude chat; load the reply with `import` |
 | `--reply` | | `import`, required: the file holding the JSON reply from the Claude chat |
-| `--forge` | | `sim` and `all`, required: path to Forge's `forge-gui-desktop-...-jar-with-dependencies.jar` (or `forge.exe`) |
-| `--games` | 1000 | Games per matchup |
-| `--workers` | 2 | Forge processes at once. Each uses about 2 GB of memory; raise it if your PC has spare cores and RAM |
-| `--batch` | 50 | Games per Forge launch. Seats alternate between batches, but Forge decides who plays first in each game, so the results count games on the play and on the draw separately |
-| `--format` | constructed | Forge game type passed to `-f`; `sealed` also exists |
-| `--game-timeout` | 300 | Forge's per-game time limit passed to `-c` |
-| `--java-mem` | 2g | Java heap per Forge process |
-| `--model` | claude-opus-5-5 | Use `claude-sonnet-5-5` for a cheaper build step |
-| `--notes` | | Extra context for Claude, e.g. `--notes "they played mono-red last week"` |
-| `--out` | run | Output folder. Use a new one per opponent |
-| `--fresh` | off | Ignore earlier logs. Without it, re-running `sim` reuses a batch only if it finished every game with the same decks and settings; logs from older versions run again once |
+| `--forge` | | `sim`, `all` and `goldfish`, required: path to Forge's `forge-gui-desktop-...-jar-with-dependencies.jar` (or `forge.exe`) |
+| `--games` | 1000 | `sim`, `all` and `goldfish`: games per matchup (for `goldfish`, per deck) |
+| `--workers` | 2 | `sim`, `all` and `goldfish`: Forge processes at once. Each uses about 2 GB of memory; raise it if your PC has spare cores and RAM |
+| `--batch` | 50 | `sim`, `all` and `goldfish`: games per Forge launch. Seats alternate between batches, but Forge decides who plays first in each game, so the results count games on the play and on the draw separately. For `goldfish`, `--batch 1` reduces the skew toward your deck being on the draw, but doesn't force an even split (see above) |
+| `--format` | constructed | `sim`, `all` and `goldfish`: Forge game type passed to `-f`; `sealed` also exists |
+| `--game-timeout` | 300 | `sim`, `all` and `goldfish`: Forge's per-game time limit passed to `-c` |
+| `--java-mem` | 2g | `sim`, `all` and `goldfish`: Java heap per Forge process |
+| `--model` | claude-opus-5-5 | `build` and `all`: use `claude-sonnet-5-5` for a cheaper build step |
+| `--notes` | | `build` and `all`: extra context for Claude, e.g. `--notes "they played mono-red last week"` |
+| `--out` | run | Every command: output folder. Use a new one per opponent |
+| `--fresh` | off | `sim`, `all` and `goldfish`: ignore earlier logs. Without it, re-running `sim` (or `goldfish`) reuses a batch only if it finished every game with the same decks and settings; logs from older versions run again once |
 
 ## If something goes wrong
 

@@ -10,6 +10,9 @@ sealed_sim.py - Predict sealed decks with Claude, then test them in Forge.
   sim     Play every (my deck x their deck) matchup in Forge's headless
           simulator and print a win-rate table.
   all     build, then sim.
+  goldfish
+          Play each of my decks against 40 Plains that do nothing, and report
+          how many turns each takes to win, on the play and on the draw.
 
 Only the Python standard library is used. Needs Python 3.15+, and Java for Forge.
 """
@@ -22,6 +25,7 @@ import math
 import os
 import re
 import signal
+import statistics
 import subprocess
 import sys
 import threading
@@ -29,6 +33,7 @@ import time
 import urllib.error
 import urllib.request
 import weakref
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
@@ -48,6 +53,8 @@ ROUNDS_RE = re.compile(r"Game Outcome: Turn (\d+)")
 # The only lines of Forge's output a batch log keeps.
 KEEP_RE = re.compile(r"Turn: Turn 1 \(|Game Outcome:|Match Result:|Game Result:|" + DRAW_RE.pattern)
 # Per-pair totals from run_sim. on_play/on_draw count only decided games whose first player was logged.
+# run_sim also adds "tally": a Counter of (side, won, rounds) per game with a result; side is None when no
+# first player was logged, and a draw counts as not won.
 EMPTY_STATS = dict.fromkeys(("me", "opp", "draws", "missing", "on_play_wins", "on_play_games",
                              "on_draw_wins", "on_draw_games"), 0)
 
@@ -721,8 +728,10 @@ def run_batch(job, base_cmd, cwd, deck_dir, args, stopped, live, halt):
     if killed and proc.poll() is None:
         # Still running: halt before this worker can start another batch beside it.
         halt()
+        # Re-running all would rebuild the decks, so it resumes with sim too.
+        resume = "goldfish" if getattr(args, "command", "sim") == "goldfish" else "sim"
         raise SimError(f"Forge (process {proc.pid}) ran past its batch time limit and couldn't be stopped, "
-                       "so the run has stopped. Once that process has ended, run sim again to resume; "
+                       f"so the run has stopped. Once that process has ended, run {resume} again to resume; "
                        "finished batches are kept.")
     # Forge's full output runs to tens of KB a game: keep only each game's lines.
     kept = "".join(line for line in (stdout or "").splitlines(keepends=True) if KEEP_RE.search(line))
@@ -737,10 +746,11 @@ def run_batch(job, base_cmd, cwd, deck_dir, args, stopped, live, halt):
     return job, wins, draws, time.time() - start, False, games
 
 
-def run_sim(plan, pairs, args, progress=None, cancel=None):
+def run_sim(plan, pairs, args, progress=None, cancel=None, log_prefix=""):
     """Play plan["mine"][i] vs plan["theirs"][j] in Forge for each (i, j) in pairs.
 
     One test game per pair runs first; a pair whose game reports no result raises SimError.
+    log_prefix starts every log file name, so another command's logs never overwrite or get reused as sim's.
     progress(done_games, total_games, job, cached, eta_secs) is called after each finished batch.
     Setting the cancel event stops the run: no new batch starts and the Forge processes it started
     are killed; finished batch logs stay for a resume. Any error or Ctrl+C stops it the same way.
@@ -766,10 +776,10 @@ def run_sim(plan, pairs, args, progress=None, cancel=None):
                 "i": i, "j": j, "games": n, "me_seat": 1 if me_first else 2,
                 "first": me["file"] if me_first else opp["file"],
                 "second": opp["file"] if me_first else me["file"],
-                "log": log_dir / f"m{i + 1}_o{j + 1}_b{k + 1:03d}.log",
+                "log": log_dir / f"{log_prefix}m{i + 1}_o{j + 1}_b{k + 1:03d}.log",
             })
             if k == 0:
-                probes.append(dict(jobs[-1], games=1, log=log_dir / f"probe_m{i + 1}_o{j + 1}.log"))
+                probes.append(dict(jobs[-1], games=1, log=log_dir / f"{log_prefix}probe_m{i + 1}_o{j + 1}.log"))
             remaining -= n
             k += 1
 
@@ -815,7 +825,7 @@ def run_sim(plan, pairs, args, progress=None, cancel=None):
             stats = {}
             done_games, started = 0, time.time()
             for job, wins, draws, secs, cached, games in finished(jobs, args):
-                s = stats.setdefault((job["i"], job["j"]), dict(EMPTY_STATS))
+                s = stats.setdefault((job["i"], job["j"]), dict(EMPTY_STATS, tally=Counter()))
                 me_seat = job["me_seat"]
                 s["me"] += wins[me_seat]
                 s["opp"] += wins[3 - me_seat]
@@ -823,8 +833,11 @@ def run_sim(plan, pairs, args, progress=None, cancel=None):
                 s["missing"] += max(0, job["games"] - wins[1] - wins[2] - draws)
                 # Forge, not the seat order, picks who plays first: read it from each game.
                 for g in games:
-                    if g["first"] in (1, 2) and g["winner"] in (1, 2):
+                    side = None
+                    if g["first"] in (1, 2):
                         side = "on_play" if g["first"] == me_seat else "on_draw"
+                    s["tally"][(side, g["winner"] == me_seat, g["rounds"])] += 1
+                    if side and g["winner"] in (1, 2):
                         s[side + "_games"] += 1
                         s[side + "_wins"] += g["winner"] == me_seat
                 done_games += job["games"]
@@ -931,6 +944,94 @@ def report(plan, stats, out_dir):
     print(f"\nSaved {out_dir / 'results.txt'} and {out_dir / 'results.csv'}")
 
 
+def cmd_goldfish(args):
+    """Play each of my decks against 40 Plains that do nothing, and report the turns each took to win."""
+    out_dir = Path(args.out)
+    plan_path = out_dir / "plan.json"
+    if not plan_path.exists():
+        raise SimError(f"No {plan_path}; run build (or import) first.")
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    deck_dir = out_dir / "decks"
+    deck_dir.mkdir(exist_ok=True)
+    # The layout write_decks uses.
+    (deck_dir / "goldfish.dck").write_text("[metadata]\nName=Goldfish\n[Main]\n40 Plains\n[Sideboard]\n",
+                                           encoding="utf-8")
+    plan = {"mine": plan["mine"], "theirs": [{"label": "Goldfish", "file": "goldfish.dck", "likelihood": 1}]}
+
+    def show(done_games, total_games, job, cached, eta):
+        note = " (from earlier run)" if cached else ""
+        print(f"  {done_games}/{total_games} games done{note}, about {eta / 60:.0f} min left")
+
+    pairs = [(i, 0) for i in range(len(plan["mine"]))]
+    try:
+        stats = run_sim(plan, pairs, args, show, log_prefix="goldfish_")
+    except KeyboardInterrupt:
+        # run_sim has already stopped its workers and ended the Forge processes it started.
+        print("Stopped. Finished batches are kept; run goldfish again to resume.", file=sys.stderr)
+        sys.exit(130)
+    goldfish_report(plan, stats, out_dir)
+
+
+def goldfish_report(plan, stats, out_dir):
+    """The Forge round in which each of my decks beat the goldfish (stats[(i, 0)]), on the play and on the draw.
+
+    The round is Forge's `Game Outcome: Turn N`, usually but not always my deck's own turn count (the goldfish
+    on the play can lose during its turn N before my deck's). The spread is the quartiles from
+    statistics.quantiles(method="inclusive"); a single win gives that round for all three. Wins with no logged
+    round count as wins but not in the rounds.
+    """
+    rows = []
+    lines = ["", "GOLDFISH: the Forge round in which your deck beat 40 Plains that do nothing "
+             "(round N is usually your deck's Nth turn)", ""]
+    for i, me in enumerate(plan["mine"]):
+        s = stats.get((i, 0), {})
+        tally = s.get("tally", {})
+        lines.append(me["label"])
+        for side, name in (("on_play", "on the play"), ("on_draw", "on the draw")):
+            games = wins = 0
+            by_turn = Counter()
+            for (game_side, won, turn), n in tally.items():
+                if game_side == side:
+                    games += n
+                    if won:
+                        wins += n
+                        if turn is not None:
+                            by_turn[turn] += n
+            q1 = median = q3 = counts = ""
+            line = f"  {name}: {games} games, {wins} won, {games - wins} not won"
+            if by_turn:
+                q1, median, q3 = (f"{x:g}" for x in statistics.quantiles(sorted(by_turn.elements()), n=4,
+                                                                          method="inclusive"))
+                counts = " ".join(f"{turn}:{by_turn[turn]}" for turn in sorted(by_turn))
+                line += f"  |  median round {median}, middle half {q1}-{q3}  |  wins by round {counts}"
+            if untimed := wins - by_turn.total():
+                line += f"  |  {untimed} win{'s' if untimed > 1 else ''} with no logged round"
+            lines.append(line)
+            rows.append({"my_deck": me["label"], "side": side, "games": games, "wins": wins,
+                         "not_won": games - wins, "median_turns": median, "q1_turns": q1, "q3_turns": q3,
+                         "turn_counts": counts})
+        neither = []
+        if unknown := sum(n for (game_side, _, _), n in tally.items() if game_side is None):
+            neither.append(f"{unknown} games with no logged first player")
+        if s.get("missing"):
+            neither.append(f"{s['missing']} games with no result")
+        if neither:
+            lines.append("  on neither side: " + ", ".join(neither))
+        lines.append("")
+    lines += ["Not won = lost (e.g. ran out of cards) or drawn. Middle half = the middle 50% of the winning rounds.",
+              "A deck that wins consistently is usually on the draw after game 1, because Forge has the previous "
+              "game's loser play first. --batch 1 starts a new match for each game: that reduces the skew but "
+              "doesn't force an even split, and each game then waits about 15 s for Forge to start."]
+    text = "\n".join(lines)
+    print(text)
+    (out_dir / "goldfish.txt").write_text(text, encoding="utf-8")
+    with open(out_dir / "goldfish.csv", "w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"\nSaved {out_dir / 'goldfish.txt'} and {out_dir / 'goldfish.csv'}")
+
+
 def positive_int(text):
     """argparse type for counts that must be at least 1."""
     value = int(text)
@@ -964,12 +1065,12 @@ def main():
         p.add_argument("--java-mem", default="2g", help="Java heap per Forge process (default 2g)")
         p.add_argument("--fresh", action="store_true", help="ignore logs from earlier runs")
 
-    for name in ("build", "import", "sim", "all"):
+    for name in ("build", "import", "sim", "all", "goldfish"):
         p = sub.add_parser(name)
         p.add_argument("--out", default="run", help="output folder (default ./run)")
         if name in ("build", "all"):
             add_build_args(p)
-        if name in ("sim", "all"):
+        if name in ("sim", "all", "goldfish"):
             add_sim_args(p)
         if name == "import":
             p.add_argument("--reply", required=True, help="file holding the JSON reply from Claude")
@@ -982,6 +1083,8 @@ def main():
             cmd_import(args)
         elif args.command == "sim":
             cmd_sim(args)
+        elif args.command == "goldfish":
+            cmd_goldfish(args)
         else:
             if getattr(args, "manual", False):
                 sys.exit("'all' can't use --manual; run build --manual, then import, then sim.")
