@@ -42,6 +42,14 @@ USER_AGENT = "sealed-sim/1.0 (personal sealed deckbuilding script)"
 # Players are named "Ai(1)-<deck name>" and "Ai(2)-<deck name>" in the order given.
 RESULT_RE = re.compile(r"Game Result: Game (\d+) ended in (\d+) ms\. Ai\((\d+)\)-.*? has won!")
 DRAW_RE = re.compile(r"Game Result: Game (\d+) ended in a Draw")
+# Forge's full output (no -q) names each game's first player only here, and its length in rounds.
+FIRST_RE = re.compile(r"Turn: Turn 1 \(Ai\((\d+)\)-")
+ROUNDS_RE = re.compile(r"Game Outcome: Turn (\d+)")
+# The only lines of Forge's output a batch log keeps.
+KEEP_RE = re.compile(r"Turn: Turn 1 \(|Game Outcome:|Match Result:|Game Result:|" + DRAW_RE.pattern)
+# Per-pair totals from run_sim. on_play/on_draw count only decided games whose first player was logged.
+EMPTY_STATS = dict.fromkeys(("me", "opp", "draws", "missing", "on_play_wins", "on_play_games",
+                             "on_draw_wins", "on_draw_games"), 0)
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -539,6 +547,17 @@ def wilson(wins, n, z=1.96):
     return max(0.0, centre - half), min(1.0, centre + half)
 
 
+def blend(play_wins, play_games, draw_wins, draw_games):
+    """The 50/50 play/draw win rate and its 95% range, or None if either side has no decided games."""
+    if not play_games or not draw_games:
+        return None
+    p1, p2 = play_wins / play_games, draw_wins / draw_games
+    (l1, u1), (l2, u2) = wilson(play_wins, play_games), wilson(draw_wins, draw_games)
+    mid = (p1 + p2) / 2
+    # MOVER (Zou & Donner): the average's range from each side's Wilson range, so a thin side widens it.
+    return mid, max(0.0, mid - math.hypot(p1 - l1, p2 - l2) / 2), min(1.0, mid + math.hypot(u1 - p1, u2 - p2) / 2)
+
+
 def forge_command(forge_path, java_mem):
     p = Path(forge_path).expanduser().resolve()
     if not p.exists():
@@ -555,6 +574,23 @@ def parse_log(text):
         if seat in wins:
             wins[seat] += 1
     return wins, len(DRAW_RE.findall(text))
+
+
+def parse_games(text):
+    """Each game in order as {"first", "rounds", "winner"}: seats and a round count, None where not logged.
+
+    winner is None for a draw. Seats, not deck names: a mirror's players share one name.
+    """
+    games, first, rounds = [], None, None
+    for line in text.splitlines():
+        if m := FIRST_RE.search(line):
+            first = int(m[1])
+        elif m := ROUNDS_RE.search(line):
+            rounds = int(m[1])
+        elif (m := RESULT_RE.search(line)) or DRAW_RE.search(line):
+            games.append({"first": first, "rounds": rounds, "winner": int(m[3]) if m else None})
+            first = rounds = None
+    return games
 
 
 def batch_fingerprint(cmd, deck_dir, job):
@@ -633,12 +669,13 @@ def kill_tree(proc):
 def run_batch(job, base_cmd, cwd, deck_dir, args, stopped, live, halt):
     """Run one batch in Forge, or reuse its log. None if the run stopped before or during the batch.
 
-    stopped() turns True when the run is ending; each Forge process started is added to live. If Forge
-    can't be stopped after its time limit, halt() stops the whole run and SimError is raised.
+    Returns (job, wins by seat, draws, seconds, reused log, parse_games list). stopped() turns True when
+    the run is ending; each Forge process started is added to live. If Forge can't be stopped after its
+    time limit, halt() stops the whole run and SimError is raised.
     """
     log_path = job["log"]
     cmd = base_cmd + ["sim", "-D", str(deck_dir.resolve()), "-d", job["first"], job["second"],
-                      "-n", str(job["games"]), "-f", args.format, "-q"]
+                      "-n", str(job["games"]), "-f", args.format]
     if args.game_timeout:
         cmd += ["-c", str(args.game_timeout)]
     fingerprint = batch_fingerprint(cmd, deck_dir, job)
@@ -649,7 +686,7 @@ def run_batch(job, base_cmd, cwd, deck_dir, args, stopped, live, halt):
             wins, draws = parse_log(text)
             # parse_log scores only seats 1 and 2; any other winner means a game is missing.
             if sum(wins.values()) + draws == job["games"]:
-                return job, wins, draws, 0.0, True
+                return job, wins, draws, 0.0, True, parse_games(text)
     start = time.time()
     with _LAUNCH_LOCK:
         if stopped():
@@ -687,11 +724,17 @@ def run_batch(job, base_cmd, cwd, deck_dir, args, stopped, live, halt):
         raise SimError(f"Forge (process {proc.pid}) ran past its batch time limit and couldn't be stopped, "
                        "so the run has stopped. Once that process has ended, run sim again to resume; "
                        "finished batches are kept.")
-    text = (stdout or "") + "\n--- stderr ---\n" + (stderr or "") + ("\n--- batch timed out ---" if killed else "")
-    log_path.write_text((fingerprint or "fingerprint: unavailable") + "\n" + " ".join(cmd) + "\n\n" + text,
+    # Forge's full output runs to tens of KB a game: keep only each game's lines.
+    kept = "".join(line for line in (stdout or "").splitlines(keepends=True) if KEEP_RE.search(line))
+    rest = "\n--- stderr ---\n" + (stderr or "") + ("\n--- batch timed out ---" if killed else "")
+    wins, draws = parse_log(kept + rest)
+    games = parse_games(kept + rest)
+    if sum(wins.values()) + draws < job["games"]:
+        # Short of results: keep the end of Forge's output too, which the test game's error message shows.
+        kept += "--- end of Forge's output ---\n" + (stdout or "")[-2500:]
+    log_path.write_text((fingerprint or "fingerprint: unavailable") + "\n" + " ".join(cmd) + "\n\n" + kept + rest,
                         encoding="utf-8")
-    wins, draws = parse_log(text)
-    return job, wins, draws, time.time() - start, False
+    return job, wins, draws, time.time() - start, False, games
 
 
 def run_sim(plan, pairs, args, progress=None, cancel=None):
@@ -752,7 +795,7 @@ def run_sim(plan, pairs, args, progress=None, cancel=None):
             # One game per matchup first, so a broken setup or deck fails fast instead of after hours.
             print("Checking that Forge runs and can load the decks...")
             slowest = 0.0
-            for job, wins, draws, secs, _ in finished(probes, argparse.Namespace(**{**vars(args), "fresh": True})):
+            for job, wins, draws, secs, _, _ in finished(probes, argparse.Namespace(**{**vars(args), "fresh": True})):
                 if sum(wins.values()) + draws == 0:
                     tail = job["log"].read_text(encoding="utf-8", errors="replace")[-2500:]
                     raise SimError(f"Test game {plan['mine'][job['i']]['label']} vs "
@@ -771,13 +814,19 @@ def run_sim(plan, pairs, args, progress=None, cancel=None):
 
             stats = {}
             done_games, started = 0, time.time()
-            for job, wins, draws, secs, cached in finished(jobs, args):
-                s = stats.setdefault((job["i"], job["j"]), {"me": 0, "opp": 0, "draws": 0, "missing": 0})
+            for job, wins, draws, secs, cached, games in finished(jobs, args):
+                s = stats.setdefault((job["i"], job["j"]), dict(EMPTY_STATS))
                 me_seat = job["me_seat"]
                 s["me"] += wins[me_seat]
                 s["opp"] += wins[3 - me_seat]
                 s["draws"] += draws
                 s["missing"] += max(0, job["games"] - wins[1] - wins[2] - draws)
+                # Forge, not the seat order, picks who plays first: read it from each game.
+                for g in games:
+                    if g["first"] in (1, 2) and g["winner"] in (1, 2):
+                        side = "on_play" if g["first"] == me_seat else "on_draw"
+                        s[side + "_games"] += 1
+                        s[side + "_wins"] += g["winner"] == me_seat
                 done_games += job["games"]
                 elapsed = time.time() - started
                 eta = elapsed / done_games * (total_games - done_games) if done_games else 0
@@ -816,29 +865,60 @@ def cmd_sim(args):
 
 
 def report(plan, stats, out_dir):
-    rows, lines = [], ["", "RESULTS (your win % per matchup, 95% range, draws excluded)", ""]
+    def pct_cols(prefix, values):
+        """prefix_win_pct, _ci_low and _ci_high, rounded like the other columns; empty strings for n/a (None)."""
+        return dict(zip((prefix + "_win_pct", prefix + "_ci_low", prefix + "_ci_high"),
+                        [round(x, 4) for x in values] if values else ["", "", ""]))
+
+    rows, lines = [], ["", "RESULTS (your win % per matchup: 50/50 play/draw blend, 95% range, draws excluded)", ""]
     for i, me in enumerate(plan["mine"]):
         lines.append(me["label"])
-        expected = 0.0
+        expected, used_all_games, undecided = 0.0, False, []
         for j, opp in enumerate(plan["theirs"]):
-            s = stats.get((i, j), {"me": 0, "opp": 0, "draws": 0, "missing": 0})
+            s = stats.get((i, j), EMPTY_STATS)
             n = s["me"] + s["opp"]
             pct = s["me"] / n if n else 0.0
             lo, hi = wilson(s["me"], n)
-            expected += pct * opp.get("likelihood", 0)
+            sides, split = [], {}
+            for side, name in (("on_play", "on the play"), ("on_draw", "on the draw")):
+                wins, games = s[side + "_wins"], s[side + "_games"]
+                rate = (wins / games, *wilson(wins, games)) if games else None
+                split |= {side + "_wins": wins, side + "_games": games, **pct_cols(side, rate)}
+                sides.append(f"{name} {rate[0]:.1%} ({rate[1]:.0%}-{rate[2]:.0%}, {games} games)" if rate
+                             else f"{name} n/a (0 games)")
+            b = blend(s["on_play_wins"], s["on_play_games"], s["on_draw_wins"], s["on_draw_games"])
+            head, head_lo, head_hi = b or (pct, lo, hi)
+            unknown = n - s["on_play_games"] - s["on_draw_games"]  # decided, but no first player logged
             extra = []
             if s["draws"]:
                 extra.append(f"{s['draws']} draws")
             if s["missing"]:
                 extra.append(f"{s['missing']} games with no result")
-            lines.append(f"  vs {opp['label']:<32} {pct:6.1%}  ({lo:.0%}-{hi:.0%}, {n} games)"
-                         + (f"  [{', '.join(extra)}]" if extra else ""))
+            if not n:
+                # No decided games is no evidence, not a loss: leave it out of the expected number.
+                if opp.get("likelihood", 0) > 0:
+                    undecided.append(opp["label"])
+                headline = f"{'n/a':>6}  (0 decided games)"
+            else:
+                used_all_games = used_all_games or not b
+                expected += head * opp.get("likelihood", 0)
+                headline = f"{head:6.1%}  ({head_lo:.0%}-{head_hi:.0%}, {n} games"
+                if b and unknown:
+                    headline += f", {unknown} with no logged first player"
+                headline += ")" if b else ")  all games (play/draw blend n/a)"
+            lines.append(f"  vs {opp['label']:<32} {headline}" + (f"  [{', '.join(extra)}]" if extra else ""))
+            lines.append("      " + "  |  ".join(sides + [f"all games {pct:.1%}" if n else "all games n/a"]))
             rows.append({"my_deck": me["label"], "opponent_deck": opp["label"],
                          "opponent_likelihood": round(opp.get("likelihood", 0), 3),
                          "my_wins": s["me"], "opp_wins": s["opp"], "draws": s["draws"],
                          "no_result": s["missing"], "win_pct": round(pct, 4),
-                         "ci_low": round(lo, 4), "ci_high": round(hi, 4)})
-        lines.append(f"  => expected vs this opponent (weighted by likelihood): {expected:.1%}")
+                         "ci_low": round(lo, 4), "ci_high": round(hi, 4), **split, **pct_cols("blend", b)})
+        if undecided:
+            lines.append("  => expected vs this opponent (weighted by likelihood): "
+                         f"n/a (no decided games vs {', '.join(undecided)})")
+        else:
+            lines.append(f"  => expected vs this opponent (weighted by likelihood): {expected:.1%}"
+                         + ("  (all games where the blend is n/a)" if used_all_games else ""))
         lines.append("")
     lines.append("Forge's AI pilots both decks, so use these to compare decks, not as exact odds.")
     text = "\n".join(lines)

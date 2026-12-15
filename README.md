@@ -47,8 +47,8 @@ python sealed_sim.py sim --forge <path to Forge jar> --games 1000
 |---|---|
 | `decks.md` | Every deck with its game plan and, for the opponent, how likely Claude thinks it is |
 | `decks/*.dck` | The Forge deck files |
-| `results.txt` / `results.csv` | Your win % in each matchup with a 95% range, plus one number weighted by how likely each opponent deck is |
-| `logs/` | Forge's raw output for every batch |
+| `results.txt` / `results.csv` | Your win % in each matchup: the headline is the 50/50 blend of your win % on the play and on the draw, with a 95% range. Below it: on the play and on the draw, each with its range and game count, and all games together. If one side has no games, the headline is the all-games % instead, marked as such. Plus one number weighted by how likely each opponent deck is. `results.csv` adds the play, draw and blend columns after the existing ones |
+| `logs/` | Forge's per-game lines for every batch (who played first, how long the game ran, who won), plus the end of Forge's output for a batch that's missing results |
 
 ## Useful options
 
@@ -61,7 +61,7 @@ python sealed_sim.py sim --forge <path to Forge jar> --games 1000
 | `--forge` | | `sim` and `all`, required: path to Forge's `forge-gui-desktop-...-jar-with-dependencies.jar` (or `forge.exe`) |
 | `--games` | 1000 | Games per matchup |
 | `--workers` | 2 | Forge processes at once. Each uses about 2 GB of memory; raise it if your PC has spare cores and RAM |
-| `--batch` | 50 | Games per Forge launch. Seats alternate between batches so neither deck always goes first |
+| `--batch` | 50 | Games per Forge launch. Seats alternate between batches, but Forge decides who plays first in each game, so the results count games on the play and on the draw separately |
 | `--format` | constructed | Forge game type passed to `-f`; `sealed` also exists |
 | `--game-timeout` | 300 | Forge's per-game time limit passed to `-c` |
 | `--java-mem` | 2g | Java heap per Forge process |

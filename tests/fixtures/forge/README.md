@@ -16,7 +16,7 @@ Real output from Forge 2.0.16 (banner: `Forge v.2.0.16-SNAPSHOT-11.11`), Java 21
 
 ## Command
 
-Run with the jar's folder as the working directory, like `run_batch` but without `-q`:
+Run with the jar's folder as the working directory; this is the command `run_batch` runs (without `-q` since #11):
 
 ```
 java -Xmx2g -jar <forge jar> sim -D <deck folder> -d <deck1.dck> <deck2.dck> -n 5 -f constructed -c 300
