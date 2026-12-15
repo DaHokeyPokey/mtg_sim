@@ -16,10 +16,12 @@ Only the Python standard library is used. Needs Python 3.9+, and Java for Forge.
 import argparse
 import csv
 import hashlib
+import http.client
 import json
 import math
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -93,6 +95,25 @@ def http_json(url, payload=None, headers=None, timeout=60):
         return json.loads(resp.read().decode("utf-8"))
 
 
+def net_error(err):
+    """(reason, billed) for a network error that isn't an HTTP error. Never the request itself.
+    billed says how a call that was probably billed failed: "timed out", "was cut off" or ""."""
+    if isinstance(err, http.client.IncompleteRead):
+        return "reply cut off", "was cut off"  # never err.partial: it's part of the reply
+    cause = err.reason if isinstance(err, urllib.error.URLError) else err
+    # socket.timeout is its own OSError on Python 3.9 and TimeoutError from 3.10.
+    return str(cause), "timed out" if isinstance(cause, (socket.timeout, TimeoutError)) else ""
+
+
+def error_detail(err, limit):
+    """": <start of the HTTP error's body>", or "" when the body is empty or reading it fails too."""
+    try:
+        detail = err.read().decode(errors="replace")[:limit]
+    except (OSError, http.client.IncompleteRead):
+        return ""
+    return f": {detail}" if detail else ""
+
+
 def slim_card(card):
     faces = card.get("card_faces") or [card]
     text = " // ".join(f.get("oracle_text", "") for f in faces).replace("\n", " / ")
@@ -141,12 +162,20 @@ def fetch_card_data(entries, cache_path):
             else:
                 ids.append({"name": e["name"]})
         print(f"  Scryfall: looking up {len(ids)} cards...")
-        try:
-            resp = http_json(SCRYFALL_COLLECTION, {"identifiers": ids},
-                             {"User-Agent": USER_AGENT, "Accept": "application/json",
-                              "Content-Type": "application/json"})
-        except urllib.error.HTTPError as err:
-            raise SimError(f"Scryfall error {err.code}: {err.read().decode(errors='replace')[:300]}")
+        for attempt in range(2):
+            try:
+                resp = http_json(SCRYFALL_COLLECTION, {"identifiers": ids},
+                                 {"User-Agent": USER_AGENT, "Accept": "application/json",
+                                  "Content-Type": "application/json"})
+                break
+            except urllib.error.HTTPError as err:
+                raise SimError(f"Scryfall error {err.code}{error_detail(err, 300)}")
+            except (OSError, http.client.IncompleteRead) as err:  # dropped, DNS, timeout or cut-off reply
+                reason, _ = net_error(err)
+                if attempt:
+                    raise SimError(f"Couldn't reach Scryfall ({reason}); check your connection and try again.")
+                print(f"  Network error ({reason}), retrying in 5s...")
+                time.sleep(5)
         for card in resp.get("data", []):
             s = slim_card(card)
             cache["by_id"][card["id"]] = s
@@ -267,17 +296,31 @@ def call_claude(messages, model, api_key, max_tokens=16000):
     }
     headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01",
                "content-type": "application/json"}
+    billed = ""  # how the one retried, probably billed call failed
     for attempt in range(5):
         try:
             return http_json(ANTHROPIC_URL, body, headers, timeout=600)
         except urllib.error.HTTPError as err:
-            detail = err.read().decode(errors="replace")[:500]
+            detail = error_detail(err, 500)
             if err.code in (429, 500, 502, 503, 529) and attempt < 4:
                 wait = 10 * (attempt + 1)
                 print(f"  API busy ({err.code}), retrying in {wait}s...")
                 time.sleep(wait)
                 continue
-            raise SimError(f"Claude API error {err.code}: {detail}")
+            raise SimError(f"Claude API error {err.code}{detail}")
+        except (OSError, http.client.IncompleteRead) as err:  # dropped, DNS, timeout or cut-off reply
+            reason, failed = net_error(err)
+            if failed:
+                # Retry a timeout or cut-off reply only once, together: those calls are probably billed.
+                if billed:
+                    raise SimError(f"Claude API request {failed} twice; try again later." if billed == failed
+                                   else f"Claude API request {billed}, then {failed}; try again later.")
+                billed = failed
+            if attempt == 4:
+                raise SimError(f"Couldn't reach the Claude API ({reason}); check your connection and try again.")
+            wait = 10 * (attempt + 1)
+            print(f"  Network error ({reason}), retrying in {wait}s...")
+            time.sleep(wait)
     raise SimError("Claude API kept failing; try again later.")
 
 
@@ -434,6 +477,8 @@ def cmd_build(args):
 
 def cmd_import(args):
     out_dir = Path(args.out)
+    if not (out_dir / "pools.json").exists():
+        raise SimError(f"No pools.json in {args.out}; run build --manual first.")
     pools = json.loads((out_dir / "pools.json").read_text(encoding="utf-8"))
     raw = Path(args.reply).read_text(encoding="utf-8")
     m = re.search(r"\{.*\}", raw, re.S)  # tolerate ```json fences and surrounding text
@@ -716,6 +761,14 @@ def report(plan, stats, out_dir):
     print(f"\nSaved {out_dir / 'results.txt'} and {out_dir / 'results.csv'}")
 
 
+def positive_int(text):
+    """argparse type for counts that must be at least 1."""
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="command", required=True)
@@ -731,9 +784,9 @@ def main():
     def add_sim_args(p):
         p.add_argument("--forge", required=True,
                        help="path to Forge's forge-gui-desktop-...-jar-with-dependencies.jar (or forge.exe)")
-        p.add_argument("--games", type=int, default=1000, help="games per matchup (default 1000)")
-        p.add_argument("--batch", type=int, default=50, help="games per Forge launch (default 50)")
-        p.add_argument("--workers", type=int, default=2, help="Forge processes at once (default 2)")
+        p.add_argument("--games", type=positive_int, default=1000, help="games per matchup (default 1000)")
+        p.add_argument("--batch", type=positive_int, default=50, help="games per Forge launch (default 50)")
+        p.add_argument("--workers", type=positive_int, default=2, help="Forge processes at once (default 2)")
         p.add_argument("--format", default="constructed",
                        help="Forge game type passed to -f (default constructed; 'sealed' also exists)")
         p.add_argument("--game-timeout", type=int, default=300,

@@ -1,9 +1,11 @@
 """Characterization tests: they pin how sealed_sim.py behaves today, before any refactor."""
 import _thread
 import argparse
+import http.client
 import io
 import itertools
 import json
+import socket
 import subprocess
 import sys
 import tempfile
@@ -11,11 +13,14 @@ import threading
 import time
 import types
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import sealed_sim  # noqa: E402
+
+REAL_HTTP_JSON = sealed_sim.http_json  # setUpModule swaps it out
 
 _patches = []
 
@@ -118,12 +123,237 @@ class SimErrorTest(TempDirTest):
             "cmd_import_bad_decks": (lambda: sealed_sim.cmd_import(
                 argparse.Namespace(out=str(self.dir), reply=str(no_decks))),
                                      "Ask Claude to fix the problems above, then import again."),
+            "cmd_import_no_pools": (lambda: sealed_sim.cmd_import(
+                argparse.Namespace(out=str(self.dir / "empty"), reply=str(reply))),
+                                    f"No pools.json in {self.dir / 'empty'}; run build --manual first."),
         }
         for name, (call, message) in cases.items():
             with self.subTest(name):
                 with self.assertRaises(sealed_sim.SimError) as cm:
                     call()
                 self.assertEqual(str(cm.exception), message)
+
+
+class SimArgsTest(unittest.TestCase):
+    def parse(self, *extra):
+        argv = ["sealed_sim.py", "sim", "--forge", "x", *extra]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(sealed_sim, "cmd_sim") as cmd_sim:
+            sealed_sim.main()
+        return cmd_sim.call_args[0][0]
+
+    def test_games_batch_and_workers_below_1_are_parser_errors(self):
+        for option in ("--games", "--batch", "--workers"):
+            for value in ("0", "-1"):
+                with self.subTest(option=option, value=value):
+                    stderr = io.StringIO()
+                    with mock.patch.object(sys, "stderr", stderr), self.assertRaises(SystemExit) as cm:
+                        self.parse(option, value)
+                    self.assertEqual(cm.exception.code, 2)
+                    self.assertIn(f"argument {option}: must be at least 1", stderr.getvalue())
+
+    def test_1_and_the_defaults_are_accepted_as_ints(self):
+        args = self.parse("--games", "1", "--batch", "1", "--workers", "1")
+        self.assertEqual((args.games, args.batch, args.workers), (1, 1, 1))
+        args = self.parse()
+        self.assertEqual((args.games, args.batch, args.workers), (1000, 50, 2))
+
+
+class CutOffReply:
+    """A stub response whose read() stops part way, as http.client reports a cut-off reply."""
+    PARTIAL = b'{"content": "half of a reply'
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        raise http.client.IncompleteRead(self.PARTIAL, 100)
+
+
+class BrokenBody(io.BytesIO):
+    """An HTTP error body whose read() fails with the given error."""
+    def __init__(self, error):
+        super().__init__()
+        self.error = error
+
+    def read(self, *args):
+        raise self.error
+
+
+class NetworkErrorTest(unittest.TestCase):
+    """Network failures that aren't HTTP errors are retried, then end in a plain SimError."""
+    KEY = "sk-ant-fake-test-key"
+
+    def setUp(self):
+        self.calls, self.sleeps, self.errors, self.out = [], [], [], io.StringIO()
+        for p in (mock.patch.object(sealed_sim, "http_json", self.fake_http_json),
+                  mock.patch.object(sealed_sim.time, "sleep", self.sleeps.append),
+                  mock.patch.object(sys, "stdout", self.out)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def fake_http_json(self, url, payload=None, headers=None, timeout=60):
+        self.calls.append((url, timeout))
+        if not self.errors:
+            return {"data": [], "not_found": []}
+        error = self.errors.pop(0)
+        if isinstance(error, CutOffReply):  # run the real http_json on the stub response
+            with mock.patch.object(sealed_sim.urllib.request, "urlopen", return_value=error):
+                return REAL_HTTP_JSON(url, payload, headers, timeout)
+        raise error
+
+    def network_errors(self, errors):
+        self.calls.clear()
+        self.sleeps.clear()
+        self.errors = list(errors)
+
+    def claude(self):
+        return sealed_sim.call_claude([{"role": "user", "content": "hi"}], "model", self.KEY)
+
+    def scryfall(self):
+        entries = [{"qty": 1, "name": "Horta", "set": "", "number": "", "id": ""}]
+        with tempfile.TemporaryDirectory() as tmp:
+            return sealed_sim.fetch_card_data(entries, Path(tmp) / "card_cache.json")
+
+    def test_claude_retries_a_dropped_connection_then_answers(self):
+        self.network_errors([urllib.error.URLError(ConnectionResetError("reset")), ConnectionResetError("reset")])
+        self.assertEqual(self.claude(), {"data": [], "not_found": []})
+        self.assertEqual(self.calls, [(sealed_sim.ANTHROPIC_URL, 600)] * 3)
+        self.assertEqual(self.sleeps, [10, 20])
+        self.assertIn("(reset), retrying in 10s...", self.out.getvalue())
+
+    def test_claude_gives_up_after_5_tries_without_the_key_in_the_message(self):
+        self.network_errors([urllib.error.URLError(ConnectionRefusedError("refused"))] * 5)
+        with self.assertRaises(sealed_sim.SimError) as cm:
+            self.claude()
+        self.assertEqual(str(cm.exception),
+                         "Couldn't reach the Claude API (refused); check your connection and try again.")
+        self.assertEqual(len(self.calls), 5)
+        self.assertEqual(self.sleeps, [10, 20, 30, 40])
+        self.assertNotIn(self.KEY, str(cm.exception) + self.out.getvalue())
+
+    def test_claude_retries_a_timeout_only_once(self):
+        timeouts = [socket.timeout("timed out"), TimeoutError("timed out"),
+                    urllib.error.URLError(socket.timeout("timed out"))]
+        for i, timeout in enumerate(timeouts):
+            with self.subTest(i):
+                self.network_errors([timeout] * 5)
+                with self.assertRaises(sealed_sim.SimError) as cm:
+                    self.claude()
+                self.assertEqual(str(cm.exception), "Claude API request timed out twice; try again later.")
+                self.assertEqual(len(self.calls), 2)
+                self.assertEqual(self.sleeps, [10])
+
+    def test_claude_counts_timeouts_apart_from_dropped_connections(self):
+        self.network_errors([TimeoutError("timed out"), ConnectionResetError("reset"), TimeoutError("timed out")])
+        with self.assertRaises(sealed_sim.SimError) as cm:
+            self.claude()
+        self.assertEqual(str(cm.exception), "Claude API request timed out twice; try again later.")
+        self.assertEqual(len(self.calls), 3)
+
+    def test_claude_retries_a_busy_api_then_a_dropped_connection_then_answers(self):
+        busy = urllib.error.HTTPError(sealed_sim.ANTHROPIC_URL, 429, "Too Many Requests", {}, io.BytesIO(b"busy"))
+        self.network_errors([busy, ConnectionResetError("reset")])
+        self.assertEqual(self.claude(), {"data": [], "not_found": []})
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(self.sleeps, [10, 20])
+
+    def test_claude_stops_after_5_calls_whatever_the_mix_of_errors(self):
+        busy = [urllib.error.HTTPError(sealed_sim.ANTHROPIC_URL, 429, "Too Many Requests", {}, io.BytesIO(b"busy"))
+                for _ in range(2)]
+        self.network_errors([ConnectionResetError("reset"), busy[0], ConnectionResetError("reset"), busy[1],
+                             CutOffReply()])
+        with self.assertRaises(sealed_sim.SimError) as cm:
+            self.claude()  # a sixth call would get an answer, so no SimError
+        self.assertEqual(str(cm.exception),
+                         "Couldn't reach the Claude API (reply cut off); check your connection and try again.")
+        self.assertEqual(self.calls, [(sealed_sim.ANTHROPIC_URL, 600)] * 5)
+        self.assertEqual(self.sleeps, [10, 20, 30, 40])
+
+    def test_a_cut_off_reply_is_retried_without_showing_it(self):
+        for call, wait in ((self.claude, 10), (self.scryfall, 5)):
+            with self.subTest(call.__name__):
+                self.network_errors([CutOffReply()])
+                call()
+                self.assertEqual(len(self.calls), 2)
+                self.assertEqual(self.sleeps[0], wait)
+                self.assertIn(f"Network error (reply cut off), retrying in {wait}s...", self.out.getvalue())
+                self.assertNotIn("half of a reply", self.out.getvalue())
+
+    def test_claude_shares_its_one_retry_between_timeouts_and_cut_off_replies(self):
+        # Both calls were probably billed, so together they get one retry.
+        cases = (([TimeoutError("timed out"), CutOffReply()], 2,
+                  "Claude API request timed out, then was cut off; try again later."),
+                 ([CutOffReply(), socket.timeout("timed out")], 2,
+                  "Claude API request was cut off, then timed out; try again later."),
+                 ([CutOffReply(), ConnectionResetError("reset"), CutOffReply()], 3,
+                  "Claude API request was cut off twice; try again later."))
+        for errors, attempts, message in cases:
+            with self.subTest(message):
+                self.network_errors(errors)
+                with self.assertRaises(sealed_sim.SimError) as cm:
+                    self.claude()
+                self.assertEqual(str(cm.exception), message)
+                self.assertEqual(len(self.calls), attempts)
+                self.assertNotIn("half of a reply", self.out.getvalue())
+
+    def test_scryfall_retries_once_after_5s(self):
+        self.network_errors([socket.timeout("timed out")])
+        self.scryfall()
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.sleeps[0], 5)
+
+    def test_scryfall_gives_up_after_one_retry(self):
+        for error, reason in ((urllib.error.URLError(socket.gaierror("getaddrinfo failed")), "getaddrinfo failed"),
+                              (TimeoutError("timed out"), "timed out"),
+                              (CutOffReply(), "reply cut off")):
+            with self.subTest(reason):
+                self.network_errors([error] * 3)
+                with self.assertRaises(sealed_sim.SimError) as cm:
+                    self.scryfall()
+                self.assertEqual(str(cm.exception),
+                                 f"Couldn't reach Scryfall ({reason}); check your connection and try again.")
+                self.assertEqual(len(self.calls), 2)
+                self.assertEqual(self.sleeps, [5])
+                self.assertNotIn("half of a reply", self.out.getvalue())
+
+    def test_http_errors_are_not_retried_as_network_errors(self):
+        def http_error(url):
+            return urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(b"bad"))
+        for call, url, message in ((self.claude, sealed_sim.ANTHROPIC_URL, "Claude API error 400: bad"),
+                                   (self.scryfall, sealed_sim.SCRYFALL_COLLECTION, "Scryfall error 400: bad")):
+            with self.subTest(message):
+                self.network_errors([http_error(url)])
+                with self.assertRaises(sealed_sim.SimError) as cm:
+                    call()
+                self.assertEqual(str(cm.exception), message)
+                self.assertEqual(len(self.calls), 1)
+                self.assertEqual(self.sleeps, [])
+
+    def test_an_empty_or_unreadable_error_body_still_shows_the_status(self):
+        # With a body the message is "... error 400: <body>" (see the test above).
+        for call, url, message in ((self.claude, sealed_sim.ANTHROPIC_URL, "Claude API error 400"),
+                                   (self.scryfall, sealed_sim.SCRYFALL_COLLECTION, "Scryfall error 400")):
+            for body in (io.BytesIO(b""), BrokenBody(socket.timeout("timed out")),
+                         BrokenBody(ConnectionResetError("reset")),
+                         BrokenBody(http.client.IncompleteRead(b"partial"))):
+                with self.subTest(message, body=getattr(body, "error", "empty")):
+                    self.network_errors([urllib.error.HTTPError(url, 400, "Bad Request", {}, body)])
+                    with self.assertRaises(sealed_sim.SimError) as cm:
+                        call()
+                    self.assertEqual(str(cm.exception), message)
+                    self.assertEqual(len(self.calls), 1)
+                    self.assertEqual(self.sleeps, [])
+
+    def test_claude_backs_off_a_busy_api_whose_error_body_fails(self):
+        busy = urllib.error.HTTPError(sealed_sim.ANTHROPIC_URL, 429, "Too Many Requests", {},
+                                      BrokenBody(ConnectionResetError("reset")))
+        self.network_errors([busy])
+        self.assertEqual(self.claude(), {"data": [], "not_found": []})
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.sleeps, [10])
 
 
 class SlimCardTest(unittest.TestCase):
