@@ -1,10 +1,12 @@
 """Characterization tests: they pin how sealed_sim.py behaves today, before any refactor."""
 import _thread
 import argparse
+import contextlib
 import http.client
 import io
 import itertools
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -208,6 +210,10 @@ class NetworkErrorTest(unittest.TestCase):
         self.calls.clear()
         self.sleeps.clear()
         self.errors = list(errors)
+        for error in self.errors:
+            if isinstance(error, urllib.error.HTTPError):
+                # Unclosed, it warns whenever garbage collection reaches it, even inside a later test's stderr.
+                self.addCleanup(error.close)
 
     def claude(self):
         return sealed_sim.call_claude([{"role": "user", "content": "hi"}], "model", self.KEY)
@@ -494,15 +500,28 @@ def forge_games(cmd):
     return int(cmd[cmd.index("-n") + 1])
 
 
+class BrokenStderr(io.StringIO):
+    """A stderr nobody reads any more (a closed pipe): every write fails."""
+
+    def write(self, text):
+        raise BrokenPipeError(32, "Broken pipe")
+
+
 class FakeForge:
     """Stands in for subprocess.Popen. script(proc) returns Forge's stdout, or (stdout, stderr).
 
     A script plays a Forge still running by raising TimeoutExpired; proc.timeouts[-1] is the wait asked for.
+    kill() sets kill_tried and killed; ending the whole process tree (kill_tree) sets tree_killed too. With
+    kill_denied set, the OS won't end it: kill() raises PermissionError. hung records a wait() that would never
+    return.
     """
+    pids = itertools.count(1000)
 
     def __init__(self, cmd, script, **kwargs):
         self.cmd, self.script, self.kwargs = cmd, script, kwargs
         self.timeouts, self.killed, self.returncode = [], threading.Event(), None
+        self.tree_killed, self.pid, self.kill_denied, self.hung = threading.Event(), next(self.pids), False, False
+        self.kill_tried = threading.Event()
 
     def communicate(self, timeout=None):
         self.timeouts.append(timeout)
@@ -517,9 +536,17 @@ class FakeForge:
         return self.returncode
 
     def wait(self, timeout=None):
+        if self.returncode is None:  # still running
+            if timeout is None:
+                self.hung = True
+                raise AssertionError("wait() without a timeout on a running Forge would never return")
+            raise subprocess.TimeoutExpired(self.cmd, timeout)
         return self.returncode
 
     def kill(self):
+        self.kill_tried.set()
+        if self.kill_denied:
+            raise PermissionError(5, "Access is denied")
         self.killed.set()
         if self.returncode is None:
             self.returncode = -9
@@ -552,8 +579,8 @@ def jumping_clock():
 
 
 def assert_wait_budgets(test, proc):
-    """Forge was killed; each wait before that took _POLL_SECS, the drain after it _DRAIN_SECS."""
-    test.assertTrue(proc.killed.is_set())
+    """Forge's whole process tree was ended; each wait before that took _POLL_SECS, the drain after it _DRAIN_SECS."""
+    test.assertTrue(proc.tree_killed.is_set())
     test.assertEqual(proc.timeouts, [sealed_sim._POLL_SECS] * (len(proc.timeouts) - 1) + [sealed_sim._DRAIN_SECS])
 
 
@@ -562,13 +589,106 @@ def first_deck(cmd):
     return cmd[cmd.index("-d") + 1]
 
 
-def fake_forge(script, launches):
-    """Patch subprocess.Popen with FakeForge; each process started is appended to launches."""
+@contextlib.contextmanager
+def fake_forge(script, launches, taskkill=None):
+    """Patch subprocess.Popen with FakeForge; each process started is appended to launches.
+
+    kill_tree is replaced by ends_tree. Given taskkill, the real kill_tree runs its Windows path instead,
+    and taskkill(proc) plays taskkill.exe on the FakeForge with that PID.
+    """
     def popen(cmd, **kwargs):
         proc = FakeForge(cmd, script, **kwargs)
         launches.append(proc)
         return proc
-    return mock.patch.object(sealed_sim.subprocess, "Popen", popen)
+
+    def run(cmd, **kwargs):
+        taskkill(next(p for p in launches if str(p.pid) == cmd[-1]))
+        return subprocess.CompletedProcess(cmd, 0)
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(sealed_sim.subprocess, "Popen", popen))
+        if taskkill:
+            stack.enter_context(mock.patch.object(sealed_sim, "_WINDOWS", True))
+            stack.enter_context(mock.patch.object(sealed_sim.subprocess, "run", run))
+        else:
+            stack.enter_context(mock.patch.object(sealed_sim, "kill_tree", ends_tree))
+        yield
+
+
+def ends_tree(proc):
+    """What taskkill /F /T does to a FakeForge: end it and its whole tree, unless the OS won't."""
+    if not proc.kill_denied:
+        proc.tree_killed.set()
+        proc.kill()
+
+
+class KillTreeTest(unittest.TestCase):
+    """kill_tree ends a Forge launch and every process it started (a java launcher's real Java, a wrapper's
+    Java), then the launch itself. It never raises: the process may already be gone."""
+
+    def kill_tree(self, windows, error=None, system_root=r"D:\Win", kill_error=None, running=True):
+        """Run kill_tree on a fake process 4321; return the calls it made, in order. What it printed is in self.err.
+
+        error is raised by taskkill or killpg, kill_error by proc.kill(); running is whether the process is
+        still running when kill_tree checks.
+        """
+        calls = mock.Mock()
+        calls.run.return_value = subprocess.CompletedProcess([], 128)  # taskkill's "not found" is ignored
+        calls.run.side_effect = calls.killpg.side_effect = error
+        calls.proc.pid = 4321
+        calls.proc.kill.side_effect = kill_error
+        calls.proc.poll.return_value = None if running else 1
+        calls.proc.wait.side_effect = subprocess.TimeoutExpired("forge", 1) if running else None
+        with mock.patch.object(sealed_sim, "_WINDOWS", windows), mock.patch.dict(os.environ), \
+                mock.patch.object(sealed_sim.subprocess, "run", calls.run), \
+                mock.patch.object(sealed_sim.os, "killpg", calls.killpg, create=True), \
+                mock.patch.object(sealed_sim.signal, "SIGKILL", 9, create=True), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as self.err:
+            os.environ.pop("SystemRoot", None)
+            if system_root:
+                os.environ["SystemRoot"] = system_root
+            sealed_sim.kill_tree(calls.proc)
+        return calls.mock_calls
+
+    def test_windows_ends_the_tree_with_system32_taskkill_as_a_list_without_a_shell(self):
+        # An absolute path, so no taskkill.exe in the current folder or on PATH runs in its place.
+        for root, taskkill in ((r"D:\Win", r"D:\Win\System32\taskkill.exe"),
+                               (None, r"C:\Windows\System32\taskkill.exe")):
+            with self.subTest(SystemRoot=root):
+                self.assertEqual(self.kill_tree(windows=True, system_root=root), [
+                    mock.call.run([taskkill, "/F", "/T", "/PID", "4321"], stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, timeout=sealed_sim._DRAIN_SECS),
+                    mock.call.proc.kill()])
+
+    def test_windows_taskkill_missing_or_stuck_raises_nothing_and_still_kills_the_launch(self):
+        for error in (FileNotFoundError("taskkill.exe"), subprocess.TimeoutExpired("taskkill.exe", 10)):
+            with self.subTest(error=type(error).__name__):
+                self.assertEqual(self.kill_tree(windows=True, error=error)[-1], mock.call.proc.kill())
+
+    def test_posix_kills_the_process_group(self):
+        self.assertEqual(self.kill_tree(windows=False), [mock.call.killpg(4321, 9), mock.call.proc.kill()])
+
+    def test_posix_group_gone_or_denied_raises_nothing_and_still_kills_the_launch(self):
+        for error in (ProcessLookupError(), PermissionError()):
+            with self.subTest(error=type(error).__name__):
+                self.assertEqual(self.kill_tree(windows=False, error=error),
+                                 [mock.call.killpg(4321, 9), mock.call.proc.kill()])
+
+    def test_posix_still_kills_the_group_after_the_launch_exited(self):
+        # A forge.sh that exited can leave its Java in the group, holding the pipes; the group ID isn't
+        # reused while that Java lives, and an empty group only raises ProcessLookupError.
+        self.assertEqual(self.kill_tree(windows=False, running=False),
+                         [mock.call.killpg(4321, 9), mock.call.proc.kill()])
+
+    def test_a_launch_the_os_wont_end_is_named_on_stderr_without_raising(self):
+        warning = "Couldn't stop Forge (process 4321); end it yourself.\n"
+        for windows in (True, False):
+            # Not running: kill() was refused because it was already dying, as right after a taskkill.
+            for running, printed in ((True, warning), (False, "")):
+                with self.subTest(windows=windows, running=running):
+                    # Every stage denied: taskkill exits with an error (or killpg raises), then kill() raises.
+                    self.kill_tree(windows, error=None if windows else PermissionError(),
+                                   kill_error=PermissionError(5, "Access is denied"), running=running)
+                    self.assertEqual(self.err.getvalue(), printed)
 
 
 class RunBatchResumeTest(TempDirTest):
@@ -586,11 +706,11 @@ class RunBatchResumeTest(TempDirTest):
 
     def run_batch(self, results=GAMES, game_timeout=None, fresh=False, script=None):
         """Run the batch against a fake Forge that reports `results` games; return its commands."""
-        self.launches, self.live = [], []
+        self.launches, self.live, self.halt = [], [], mock.Mock()
         args = argparse.Namespace(fresh=fresh, format="constructed", game_timeout=game_timeout)
         with fake_forge(script or (lambda proc: game_results(results)), self.launches):
             self.result = sealed_sim.run_batch(self.job, ["forge"], self.dir, self.decks, args,
-                                               lambda: False, self.live)
+                                               lambda: False, self.live, self.halt)
         return [proc.cmd for proc in self.launches]
 
     def rewrite_results(self, results):
@@ -687,8 +807,10 @@ class RunBatchResumeTest(TempDirTest):
                         self.run_batch(game_timeout=game_timeout, fresh=True, script=script)
                     proc = self.launches[0]
                     self.assertIsInstance(proc.cmd, list)
+                    # Its own session on Mac/Linux, so kill_tree can end its process group (Windows ignores it).
                     self.assertEqual(proc.kwargs, {"cwd": self.dir, "stdout": subprocess.PIPE,
-                                                   "stderr": subprocess.PIPE, "text": True, "errors": "replace"})
+                                                   "stderr": subprocess.PIPE, "text": True, "errors": "replace",
+                                                   "start_new_session": True})
                     # Still running a second before the deadline, killed a second after: two waits, then the drain.
                     assert_wait_budgets(self, proc)
                     self.assertEqual(len(proc.timeouts), 3, proc.timeouts)
@@ -700,7 +822,7 @@ class RunBatchResumeTest(TempDirTest):
             return win(1), "java.lang.OutOfMemoryError\n"
         with jumping_clock():
             self.run_batch(script=script)
-        self.assertTrue(self.launches[0].killed.is_set())
+        self.assertTrue(self.launches[0].tree_killed.is_set())
         self.assertTrue(self.job["log"].read_text(encoding="utf-8").endswith(
             win(1) + "\n--- stderr ---\njava.lang.OutOfMemoryError\n\n--- batch timed out ---"))
         _, wins, draws, _, cached = self.result
@@ -708,13 +830,15 @@ class RunBatchResumeTest(TempDirTest):
         self.assertEqual(self.live, [])
 
     def test_batch_past_its_deadline_is_ended_even_if_its_pipes_stay_open(self):
+        # The launch itself exited (a launcher or wrapper), but Java it left holds the pipes.
         with jumping_clock():
             self.run_batch(script=pipes_held)
         assert_wait_budgets(self, self.launches[0])
-        # What the drain read before it gave up, stderr included, is kept.
+        # What the drain read before it gave up, stderr included, is kept, and the run goes on.
         self.assertTrue(self.job["log"].read_text(encoding="utf-8").endswith(
             "Forge starting\n\n--- stderr ---\nException in thread main\n\n--- batch timed out ---"))
         self.assertEqual(self.live, [])
+        self.halt.assert_not_called()
 
 
 class RunSimTest(TempDirTest):
@@ -733,9 +857,9 @@ class RunSimTest(TempDirTest):
                                        fresh=False)
         self.launches, self.progress = [], []
 
-    def run_sim(self, pairs, script=None, cancel=None):
+    def run_sim(self, pairs, script=None, cancel=None, taskkill=None):
         script = script or (lambda proc: game_results(forge_games(proc.cmd)))
-        with fake_forge(script, self.launches), mock.patch("sys.stdout", new_callable=io.StringIO):
+        with fake_forge(script, self.launches, taskkill), mock.patch("sys.stdout", new_callable=io.StringIO):
             return sealed_sim.run_sim(self.plan, pairs, self.args, lambda *call: self.progress.append(call), cancel)
 
     def logs(self):
@@ -763,7 +887,7 @@ class RunSimTest(TempDirTest):
             return runs_until_killed(proc, game_results(2))
         self.assertIsNone(self.run_sim([(0, 0)], script, cancel))
         self.assertEqual(len(self.launches), 3, "a batch started after cancel")
-        self.assertTrue(all(proc.killed.is_set() for proc in running), "a running Forge was not ended")
+        self.assertTrue(all(proc.tree_killed.is_set() for proc in running), "a running Forge was not ended")
         self.assertEqual(self.progress, [])
         self.assertEqual(self.logs(), ["probe_m1_o1.log"])
 
@@ -781,6 +905,111 @@ class RunSimTest(TempDirTest):
         self.assertLess(time.monotonic() - started, 2)
         self.assertEqual([forge_games(p.cmd) for p in self.launches], [1, 2], "a batch started after cancel")
         assert_wait_budgets(self, self.launches[1])
+        self.assertEqual(self.logs(), ["probe_m1_o1.log"])
+
+    def test_cancel_ends_a_java_launcher_and_its_real_java_promptly(self):
+        # `java` can be a launcher (Oracle's javapath on Windows): the real Java it starts holds Forge's pipes
+        # until the whole process tree is ended, so killing only the launcher waits out the drain.
+        self.args.workers = 1
+        cancel = threading.Event()
+
+        def script(proc):
+            if forge_games(proc.cmd) == 1:
+                return win(1)
+            cancel.set()  # Cancel pressed while the batch runs
+            if not proc.tree_killed.wait(proc.timeouts[-1]):
+                raise subprocess.TimeoutExpired(proc.cmd, proc.timeouts[-1])
+            return ""
+        started = time.monotonic()
+        self.assertIsNone(self.run_sim([(0, 0)], script, cancel))
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertTrue(self.launches[1].tree_killed.is_set())
+
+    def test_a_launch_both_the_run_and_its_worker_stop_is_ended_once(self):
+        # On cancel the run's own stop is still inside a slow taskkill when the batch's worker wakes from its
+        # poll and sees the run stopping too: only one of them may end the launch.
+        self.args.workers = 1
+        cancel, taskkill_started, worker_tried = threading.Event(), threading.Event(), threading.Event()
+        tree_kills = []
+
+        def taskkill(proc):
+            tree_kills.append(proc)
+            if len(tree_kills) == 1:
+                taskkill_started.set()
+                worker_tried.wait(5)  # slow: the worker reaches its next poll timeout meanwhile
+            ends_tree(proc)
+
+        def script(proc):
+            if forge_games(proc.cmd) == 1:
+                return win(1)
+            if proc.timeouts[-1] == sealed_sim._POLL_SECS:
+                cancel.set()  # Cancel pressed while the batch runs
+                taskkill_started.wait(5)  # the run's own stop reaches this Forge first
+                raise subprocess.TimeoutExpired(proc.cmd, proc.timeouts[-1])
+            worker_tried.set()  # the worker is past its own stop and draining the output
+            return runs_until_killed(proc)
+        started = time.monotonic()
+        self.assertIsNone(self.run_sim([(0, 0)], script, cancel, taskkill))
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(tree_kills, [self.launches[1]], "one launch was ended more than once")
+        self.assertEqual(self.logs(), ["probe_m1_o1.log"])
+
+    def test_a_forge_the_os_wont_end_is_named_and_the_others_still_end(self):
+        # A failed test game stops the run while two others still run, and the OS won't end one of those
+        # (taskkill and kill() both denied). The run's own error still surfaces, the other Forge still ends,
+        # the stuck one is named on stderr, and no wait without a time limit hangs on it. Naming it is best
+        # effort: a stderr that can't be written to changes nothing else.
+        self.args.workers = 3
+        for stderr in (io.StringIO(), BrokenStderr()):
+            with self.subTest(stderr=type(stderr).__name__):
+                self.launches.clear()
+                all_running = threading.Barrier(3, timeout=5)
+
+                def script(proc):
+                    if "opp1.dck" in proc.cmd:
+                        proc.kill_denied = True
+                    if len(proc.timeouts) == 1:
+                        all_running.wait()
+                    if "me2.dck" in proc.cmd:
+                        return "java.lang.RuntimeException: Card Glorpbat not found\n"
+                    if proc.kill_denied:
+                        proc.kill_tried.wait(5)  # the run's own stop reaches it first, as it usually does
+                        return pipes_held(proc)
+                    return runs_until_killed(proc, win(1))
+                with mock.patch("sys.stderr", stderr), self.assertRaises(sealed_sim.SimError) as cm:
+                    self.run_sim([(0, 0), (0, 1), (1, 1)], script, taskkill=ends_tree)
+                self.assertIn("Card Glorpbat not found", str(cm.exception))
+                stuck = next(p for p in self.launches if "opp1.dck" in p.cmd)
+                other = next(p for p in self.launches if "me1.dck" in p.cmd and "opp2.dck" in p.cmd)
+                if not isinstance(stderr, BrokenStderr):
+                    self.assertEqual(stderr.getvalue(), f"Couldn't stop Forge (process {stuck.pid}); end it yourself.\n")
+                self.assertTrue(other.tree_killed.is_set(), "the other running Forge was not ended")
+                self.assertFalse(stuck.hung, "a wait without a time limit hung on the Forge that couldn't be stopped")
+
+    def test_a_batch_past_its_deadline_whose_forge_cant_be_stopped_stops_the_run(self):
+        # The run isn't stopping, but the OS won't end a batch's Forge after its time limit (taskkill and kill()
+        # both denied). Starting the next batch beside it would pile up Forge processes past --workers, so the
+        # run stops with an error naming it. Its two waits are bounded, and no log is kept for it.
+        self.args.workers = 1  # games=4, batch=2: two batches after the test game
+
+        def script(proc):
+            if forge_games(proc.cmd) == 1:
+                return win(1)
+            proc.kill_denied = True
+            return pipes_held(proc)
+        started = time.monotonic()
+        with jumping_clock(), mock.patch("sys.stderr", new_callable=io.StringIO) as err, \
+                self.assertRaises(sealed_sim.SimError) as cm:
+            self.run_sim([(0, 0)], script, taskkill=ends_tree)
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual([forge_games(p.cmd) for p in self.launches], [1, 2], "a batch started beside the stuck Forge")
+        stuck = self.launches[1]
+        self.assertIn(f"Forge (process {stuck.pid})", str(cm.exception))
+        self.assertIn("run sim again to resume", str(cm.exception))
+        # kill_tree names it once on stderr; the error says why the run stopped and how to resume.
+        self.assertEqual(err.getvalue(), f"Couldn't stop Forge (process {stuck.pid}); end it yourself.\n")
+        self.assertFalse(stuck.hung)
+        self.assertEqual(stuck.timeouts[-1], sealed_sim._DRAIN_SECS)
         self.assertEqual(self.logs(), ["probe_m1_o1.log"])
 
     def test_a_test_game_error_only_on_stderr_reaches_the_message(self):
@@ -805,7 +1034,7 @@ class RunSimTest(TempDirTest):
             self.run_sim([(0, 0), (0, 1)], script)
         self.assertEqual([forge_games(p.cmd) for p in self.launches], [1, 1], "a full batch started")
         slow = [p for p in self.launches if "opp1.dck" in p.cmd]
-        self.assertTrue(slow[0].killed.is_set(), "the other test game's Forge was not ended")
+        self.assertTrue(slow[0].tree_killed.is_set(), "the other test game's Forge was not ended")
 
     def test_ctrl_c_mid_run_exits_130_and_a_rerun_plays_only_the_unfinished_batch(self):
         self.write("plan.json", json.dumps({"mine": self.plan["mine"][:1], "theirs": self.plan["theirs"][:1]}))
@@ -827,7 +1056,7 @@ class RunSimTest(TempDirTest):
         self.assertEqual(cm.exception.code, 130)
         self.assertEqual(err.getvalue(), "Stopped. Finished batches are kept; run sim again to resume.\n")
         batch2 = [p for p in self.launches if forge_games(p.cmd) == 2 and first_deck(p.cmd) == "opp1.dck"]
-        self.assertTrue(batch2[0].killed.is_set(), "the running Forge was not ended")
+        self.assertTrue(batch2[0].tree_killed.is_set(), "the running Forge was not ended")
         self.assertEqual(self.logs(), ["m1_o1_b001.log", "probe_m1_o1.log"])
         self.assertFalse((self.dir / "results.txt").exists())
 

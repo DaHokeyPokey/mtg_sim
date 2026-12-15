@@ -76,3 +76,4 @@ python sealed_sim.py sim --forge <path to Forge jar> --games 1000
 - **Many games with "no result"**: some games hit the time limit. Try `--game-timeout 600`.
 - **"Claude API request timed out" or "was cut off"**: the script retries such a call only once, because that retry can be billed again on top of the first call.
 - **Deck problems after `import`**: paste the listed problems back into the chat and ask Claude to fix the JSON.
+- **Stopping a run**: press Ctrl+C and let it finish stopping; it tries to stop every Forge it started and names any it couldn't, so you can end that process yourself. On Windows, a `java` launcher that has already exited can leave its Java running without a warning. On Mac/Linux, closing the terminal window instead can leave Forge running until its batch ends.
