@@ -2,6 +2,7 @@
 import _thread
 import argparse
 import contextlib
+import csv
 import http.client
 import io
 import itertools
@@ -713,6 +714,44 @@ def forge_games(cmd):
     return int(cmd[cmd.index("-n") + 1])
 
 
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "forge"
+
+
+def fixture(name):
+    """A Forge 2.0.16 sample from issue #9 (full output, no -q); read_text takes an LF or CRLF checkout alike."""
+    return (FIXTURES / name).read_text(encoding="utf-8")
+
+
+class ParseGamesTest(unittest.TestCase):
+    """Each game's first player, rounds and winner, by seat, from Forge's full output."""
+
+    def test_the_play_order_spike_samples(self):
+        # (seat that played first, rounds, winning seat) for games 1-5 of each sample.
+        expected = {
+            "sim_green_vs_red.txt": [(1, 11, 1), (2, 8, 1), (2, 11, 1), (2, 11, 1), (2, 9, 1)],
+            "sim_red_vs_green.txt": [(1, 11, 2), (1, 9, 2), (1, 14, 2), (1, 11, 2), (1, 25, 2)],
+            # A mirror: both players have the same deck name, so only the seat tells them apart.
+            "sim_green_vs_green.txt": [(1, 18, 2), (1, 34, 1), (2, 34, 2), (1, 34, 1), (2, 34, 2)],
+            "sim_green_vs_lands.txt": [(2, 5, 1), (2, 6, 1), (2, 6, 1), (2, 6, 1), (2, 6, 1)],
+            "sim_lands_vs_red.txt": [(2, 6, 2), (1, 6, 2), (1, 5, 2), (1, 6, 2), (1, 5, 2)],
+        }
+        for name, games in expected.items():
+            text = fixture(name)
+            for newline in ("\n", "\r\n"):
+                with self.subTest(name, newline=repr(newline)):
+                    parsed = sealed_sim.parse_games(text.replace("\n", newline))
+                    self.assertEqual([(g["first"], g["rounds"], g["winner"]) for g in parsed], games)
+
+    def test_a_game_with_no_first_player_line_and_a_draw(self):
+        text = ("Turn: Turn 1 (Ai(2)-Opp)\nTurn: Turn 10 (Ai(1)-Me)\nGame Outcome: Turn 7\n" + win(1, seat=1)
+                + draw(2) + "Turn: Turn 1 (Ai(1)-Me)\nGame Outcome: Turn 9\n" + win(3, seat=2))
+        self.assertEqual(sealed_sim.parse_games(text), [
+            {"first": 2, "rounds": 7, "winner": 1},
+            {"first": None, "rounds": None, "winner": None},  # as in a log from Forge's -q mode
+            {"first": 1, "rounds": 9, "winner": 2},
+        ])
+
+
 class BrokenStderr(io.StringIO):
     """A stderr nobody reads any more (a closed pipe): every write fails."""
 
@@ -944,8 +983,44 @@ class RunBatchResumeTest(TempDirTest):
         self.run_batch()
         self.rewrite_results(win(1, seat=1) + win(2, seat=2) + draw(3) + win(4, seat=1))
         self.assertEqual(self.run_batch(), [])
-        _, wins, draws, _, cached = self.result
+        _, wins, draws, _, cached, games = self.result
         self.assertEqual((wins, draws, cached), ({1: 2, 2: 1}, 1, True))
+        self.assertEqual([g["winner"] for g in games], [1, 2, None, 1])
+
+    def test_forge_runs_without_q_and_a_log_from_the_old_q_command_runs_again(self):
+        old = ["forge", "sim", "-D", str(self.decks.resolve()), "-d", "me1.dck", "opp1.dck",
+               "-n", str(self.GAMES), "-f", "constructed", "-q"]
+        self.job["log"].write_text(sealed_sim.batch_fingerprint(old, self.decks, self.job) + "\n" + " ".join(old)
+                                   + "\n\n" + game_results(self.GAMES), encoding="utf-8")
+        calls = self.run_batch()
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("-q", calls[0])
+
+    def test_the_log_keeps_only_each_games_lines_and_a_rerun_reads_the_same_games(self):
+        self.job["games"] = 5
+        sample = fixture("sim_green_vs_green.txt")
+        self.run_batch(script=lambda proc: (sample, "card warning\n"))
+        kept = [line for line in sample.splitlines()
+                if line.startswith(("Turn: Turn 1 (", "Game Outcome:", "Match Result:", "Game Result:"))]
+        log = self.job["log"].read_text(encoding="utf-8").splitlines()
+        self.assertRegex(log[0], r"^fingerprint: [0-9a-f]{64}$")
+        self.assertEqual(log[2:], [""] + kept + ["", "--- stderr ---", "card warning"])
+        self.assertEqual(len(kept), 5 * 7)  # per game: Turn 1, four Game Outcome lines, Match and Game Result
+        _, wins, draws, _, cached, games = self.result
+        self.assertEqual((wins, draws, cached), ({1: 2, 2: 3}, 0, False))
+        self.assertEqual(games, sealed_sim.parse_games(sample))
+        self.assertEqual(self.run_batch(), [])  # resumed from the kept lines alone
+        self.assertEqual(self.result[1:], ({1: 2, 2: 3}, 0, 0.0, True, games))
+
+    def test_a_batch_short_of_results_also_keeps_the_end_of_forges_output(self):
+        noise = "".join(f"Phase: step {k}\n" for k in range(500))  # far more than 2,500 characters
+        self.run_batch(script=lambda proc: (win(1) + noise + "java.lang.OutOfMemoryError\n", "stderr text\n"))
+        log = self.job["log"].read_text(encoding="utf-8")
+        self.assertTrue(log.endswith("Phase: step 499\njava.lang.OutOfMemoryError\n\n--- stderr ---\nstderr text\n"),
+                        log[-200:])
+        self.assertNotIn("Phase: step 0\n", log)
+        self.assertLess(len(log), 3200)
+        self.assertEqual(self.result[1:3], ({1: 1, 2: 0}, 0))
 
     def test_log_without_each_game_exactly_once_runs_again(self):
         cases = {
@@ -1038,8 +1113,9 @@ class RunBatchResumeTest(TempDirTest):
         self.assertTrue(self.launches[0].tree_killed.is_set())
         self.assertTrue(self.job["log"].read_text(encoding="utf-8").endswith(
             win(1) + "\n--- stderr ---\njava.lang.OutOfMemoryError\n\n--- batch timed out ---"))
-        _, wins, draws, _, cached = self.result
-        self.assertEqual((wins, draws, cached), ({1: 1, 2: 0}, 0, False))
+        # Short of results, the log also keeps the end of Forge's output; its result line still counts once.
+        _, wins, draws, _, cached, games = self.result
+        self.assertEqual((wins, draws, cached, len(games)), ({1: 1, 2: 0}, 0, False, 1))
         self.assertEqual(self.live, [])
 
     def test_batch_past_its_deadline_is_ended_even_if_its_pipes_stay_open(self):
@@ -1294,10 +1370,27 @@ class RunSimTest(TempDirTest):
                 self.assertEqual({(total, job["log"].name, was_cached)
                                   for _, total, job, was_cached, _ in self.progress},
                                  {(8, name, cached) for name in logs})
-                # The fake Forge always lets seat 1 win, and seats alternate between batches.
-                self.assertEqual(stats, {pair: {"me": 2, "opp": 2, "draws": 0, "missing": 0} for pair in pairs})
+                # The fake Forge always lets seat 1 win, and seats alternate between batches. It logs no
+                # first player, so its games count in the totals but not on the play or on the draw.
+                self.assertEqual(stats, {pair: {"me": 2, "opp": 2, "draws": 0, "missing": 0,
+                                                "on_play_wins": 0, "on_play_games": 0,
+                                                "on_draw_wins": 0, "on_draw_games": 0} for pair in pairs})
         self.assertEqual([forge_games(p.cmd) for p in self.launches].count(1), 4, "one test game per pair per run")
         self.assertEqual(self.logs(), sorted(logs + ("probe_m1_o1.log", "probe_m2_o1.log")))
+
+    def test_on_the_play_and_on_the_draw_come_from_each_games_first_player(self):
+        self.args.games, self.args.batch = 10, 5
+        samples = {"me1.dck": fixture("sim_green_vs_red.txt"),     # batch 1: my deck in seat 1
+                   "opp1.dck": fixture("sim_green_vs_green.txt")}  # batch 2: my deck in seat 2
+
+        def script(proc):
+            return win(1) if forge_games(proc.cmd) == 1 else samples[first_deck(proc.cmd)]
+        stats = self.run_sim([(0, 0)], script)
+        # Batch 1: on the play in game 1 (won), on the draw in games 2-5 (won all four).
+        # Batch 2: on the play in games 3 and 5 (won both), on the draw in games 1, 2 and 4 (won game 1).
+        self.assertEqual(stats, {(0, 0): {"me": 8, "opp": 2, "draws": 0, "missing": 0,
+                                          "on_play_wins": 3, "on_play_games": 3,
+                                          "on_draw_wins": 5, "on_draw_games": 7}})
 
     def test_a_failed_test_game_on_the_second_pair_stops_the_run(self):
         self.args.workers = 1
@@ -1360,6 +1453,82 @@ class WilsonTest(unittest.TestCase):
         lo, hi = sealed_sim.wilson(10, 10)
         self.assertAlmostEqual(lo, 0.72246, places=4)
         self.assertAlmostEqual(hi, 1.0, places=9)
+
+
+class BlendTest(unittest.TestCase):
+    """The 50/50 play/draw win rate, with a 95% range built from both sides' Wilson ranges (MOVER)."""
+
+    def assert_blend(self, counts, expected):
+        for got, want in zip(sealed_sim.blend(*counts), expected, strict=True):
+            self.assertAlmostEqual(got, want, places=5)
+
+    def test_even_sides(self):
+        # Each side's Wilson range is 0.40383-0.59617 (WilsonTest), so the blend's is sqrt(2)/2 as wide.
+        self.assert_blend((50, 100, 50, 100), (0.5, 0.431997, 0.568003))
+
+    def test_a_thin_side_widens_the_range_on_its_side(self):
+        self.assert_blend((50, 100, 10, 10), (0.75, 0.603135, 0.798085))
+        self.assert_blend((50, 100, 1, 1), (0.75, 0.350368, 0.798085))
+        self.assert_blend((9, 10, 0, 1), (0.45, 0.297922, 0.848848))
+
+    def test_all_wins_ends_at_1(self):
+        self.assert_blend((1, 1, 4, 4), (1.0, 0.533745, 1.0))
+
+    def test_a_side_with_no_decided_games_has_no_blend(self):
+        for counts in ((0, 0, 30, 40), (30, 40, 0, 0), (0, 0, 0, 0)):
+            with self.subTest(counts):
+                self.assertIsNone(sealed_sim.blend(*counts))
+
+
+class ReportTest(TempDirTest):
+    OLD_COLUMNS = ["my_deck", "opponent_deck", "opponent_likelihood", "my_wins", "opp_wins", "draws",
+                   "no_result", "win_pct", "ci_low", "ci_high"]
+    NEW_COLUMNS = ["on_play_wins", "on_play_games", "on_play_win_pct", "on_play_ci_low", "on_play_ci_high",
+                   "on_draw_wins", "on_draw_games", "on_draw_win_pct", "on_draw_ci_low", "on_draw_ci_high",
+                   "blend_win_pct", "blend_ci_low", "blend_ci_high"]
+
+    def setUp(self):
+        super().setUp()
+        plan = {"mine": [{"label": "Me1 RG"}],
+                "theirs": [{"label": "Opp1 WU", "likelihood": 0.75}, {"label": "Opp2 BR", "likelihood": 0.25}]}
+        stats = {(0, 0): {"me": 60, "opp": 50, "draws": 2, "missing": 1, "on_play_wins": 50, "on_play_games": 100,
+                          "on_draw_wins": 10, "on_draw_games": 10},
+                 # One-sided: my deck was never on the play, and 5 games logged no first player.
+                 (0, 1): {"me": 33, "opp": 12, "draws": 0, "missing": 0, "on_play_wins": 0, "on_play_games": 0,
+                          "on_draw_wins": 30, "on_draw_games": 40}}
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            sealed_sim.report(plan, stats, self.dir)
+        self.text = (self.dir / "results.txt").read_text(encoding="utf-8").splitlines()
+        with open(self.dir / "results.csv", newline="", encoding="utf-8") as fh:
+            self.header = next(csv.reader(fh))
+            fh.seek(0)
+            self.rows = list(csv.DictReader(fh))
+
+    def test_text_headline_is_the_blend_with_each_side_and_all_games_below(self):
+        self.assertEqual(self.text[1], "RESULTS (your win % per matchup: 50/50 play/draw blend, 95% range, "
+                                       "draws excluded)")
+        self.assertEqual(self.text[3:9], [
+            "Me1 RG",
+            f"  vs {'Opp1 WU':<32}  75.0%  (60%-80%, 110 games)  [2 draws, 1 games with no result]",
+            "      on the play 50.0% (40%-60%, 100 games)  |  on the draw 100.0% (72%-100%, 10 games)"
+            "  |  all games 54.5%",
+            # No games on the play: the headline is the all-games number, marked as such.
+            f"  vs {'Opp2 BR':<32}  73.3%  (59%-84%, 45 games)  all games (play/draw blend n/a)",
+            "      on the play n/a (0 games)  |  on the draw 75.0% (60%-86%, 40 games)  |  all games 73.3%",
+            # 0.75 x 75.0% (blend) + 0.25 x 73.3% (all games).
+            "  => expected vs this opponent (weighted by likelihood): 74.6%  (all games where the blend is n/a)",
+        ])
+
+    def test_csv_keeps_every_column_and_adds_the_split_at_the_end(self):
+        self.assertEqual(self.header, self.OLD_COLUMNS + self.NEW_COLUMNS)
+        self.assertEqual([[row[c] for c in self.OLD_COLUMNS] for row in self.rows], [
+            ["Me1 RG", "Opp1 WU", "0.75", "60", "50", "2", "1", "0.5455", "0.4524", "0.6354"],
+            ["Me1 RG", "Opp2 BR", "0.25", "33", "12", "0", "0", "0.7333", "0.5896", "0.8404"],
+        ])
+        self.assertEqual([[row[c] for c in self.NEW_COLUMNS] for row in self.rows], [
+            ["50", "100", "0.5", "0.4038", "0.5962", "10", "10", "1.0", "0.7225", "1.0", "0.75", "0.6031", "0.7981"],
+            ["0", "0", "", "", "", "30", "40", "0.75", "0.5981", "0.8581", "", "", ""],
+        ])
 
 
 class WriteDecksTest(TempDirTest):
