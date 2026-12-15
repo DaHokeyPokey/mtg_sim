@@ -504,7 +504,9 @@ def run_batch(job, base_cmd, cwd, deck_dir, args):
         # Reuse only a log from this exact batch that has a result for every game.
         if text.partition("\n")[0] == fingerprint and has_every_game(text, job["games"]):
             wins, draws = parse_log(text)
-            return job, wins, draws, 0.0, True
+            # parse_log scores only seats 1 and 2; any other winner means a game is missing.
+            if sum(wins.values()) + draws == job["games"]:
+                return job, wins, draws, 0.0, True
     start = time.time()
     try:
         proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, errors="replace",

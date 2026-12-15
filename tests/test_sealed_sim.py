@@ -303,12 +303,15 @@ class RunBatchResumeTest(TempDirTest):
             "win and draw for one game": win(1) + win(2) + win(3) + draw(3),
             "extra game 5": game_results(self.GAMES) + win(5),
             "extra game 0": win(0) + game_results(self.GAMES),
+            # parse_log only scores seats 1 and 2, so a seat-3 winner is a missing game.
+            "winner in seat 3": win(1) + win(2, seat=2) + draw(3) + win(4, seat=3),
         }
         for name, results in cases.items():
             with self.subTest(name):
                 self.run_batch()
                 self.rewrite_results(results)
                 self.assertEqual(len(self.run_batch()), 1)
+                self.assertFalse(self.result[4], "run_batch reported a cache hit")
 
     def test_fresh_ignores_a_matching_log(self):
         self.run_batch()
