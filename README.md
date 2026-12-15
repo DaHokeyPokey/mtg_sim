@@ -6,7 +6,7 @@
 
 1. **Python 3.9+.** The script uses only the standard library, so there's nothing to pip install.
 2. **Forge.** Download the latest release from https://github.com/Card-Forge/forge/releases and unzip it. Use a recent build so the Star Trek cards are included. Forge needs **Java 17 or newer**. Find the file named like `forge-gui-desktop-<version>-jar-with-dependencies.jar` in the Forge folder; that's what `--forge` points to.
-3. **Either** an API key from the Claude Console (set it as `ANTHROPIC_API_KEY`), **or** skip the API and use `--manual` to paste a prompt into a Claude chat.
+3. **Either** an API key from the Claude Console (set it as `ANTHROPIC_API_KEY`), **or** skip the Claude API and use `--manual` to paste a prompt into a Claude chat.
 
 ## Run it
 
@@ -56,7 +56,7 @@ python sealed_sim.py sim --forge <path to Forge jar> --games 1000
 |---|---|---|
 | `--mine` | | `build` and `all`, required: your pool (CSV export or text list) |
 | `--opp` | | `build` and `all`, required: the opponent's pool (CSV export or text list) |
-| `--manual` | off | `build` only (`all` rejects it): skip the API and write `prompt.md` to paste into a Claude chat; load the reply with `import` |
+| `--manual` | off | `build` only (`all` rejects it): skip the Claude API (card text still comes from Scryfall) and write `prompt.md` to paste into a Claude chat; load the reply with `import` |
 | `--reply` | | `import`, required: the file holding the JSON reply from the Claude chat |
 | `--forge` | | `sim` and `all`, required: path to Forge's `forge-gui-desktop-...-jar-with-dependencies.jar` (or `forge.exe`) |
 | `--games` | 1000 | Games per matchup |
@@ -74,4 +74,5 @@ python sealed_sim.py sim --forge <path to Forge jar> --games 1000
 
 - **"Forge did not report a game result"**: the script runs one test game for each matchup first (again on every resume) and shows the Forge output available for the matchup that failed. The usual causes are a wrong path, Java older than 17, or a card your Forge version doesn't have yet (update Forge).
 - **Many games with "no result"**: some games hit the time limit. Try `--game-timeout 600`.
+- **"Claude API request timed out" or "was cut off"**: the script retries such a call only once, because that retry can be billed again on top of the first call.
 - **Deck problems after `import`**: paste the listed problems back into the chat and ask Claude to fix the JSON.

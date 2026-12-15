@@ -260,6 +260,18 @@ class NetworkErrorTest(unittest.TestCase):
         self.assertEqual(len(self.calls), 3)
         self.assertEqual(self.sleeps, [10, 20])
 
+    def test_claude_stops_after_5_calls_whatever_the_mix_of_errors(self):
+        busy = [urllib.error.HTTPError(sealed_sim.ANTHROPIC_URL, 429, "Too Many Requests", {}, io.BytesIO(b"busy"))
+                for _ in range(2)]
+        self.network_errors([ConnectionResetError("reset"), busy[0], ConnectionResetError("reset"), busy[1],
+                             CutOffReply()])
+        with self.assertRaises(sealed_sim.SimError) as cm:
+            self.claude()  # a sixth call would get an answer, so no SimError
+        self.assertEqual(str(cm.exception),
+                         "Couldn't reach the Claude API (reply cut off); check your connection and try again.")
+        self.assertEqual(self.calls, [(sealed_sim.ANTHROPIC_URL, 600)] * 5)
+        self.assertEqual(self.sleeps, [10, 20, 30, 40])
+
     def test_a_cut_off_reply_is_retried_without_showing_it(self):
         for call, wait in ((self.claude, 10), (self.scryfall, 5)):
             with self.subTest(call.__name__):
@@ -320,13 +332,15 @@ class NetworkErrorTest(unittest.TestCase):
                 self.assertEqual(len(self.calls), 1)
                 self.assertEqual(self.sleeps, [])
 
-    def test_an_unreadable_error_body_still_shows_the_status(self):
-        for call, url, message in ((self.claude, sealed_sim.ANTHROPIC_URL, "Claude API error 400: "),
-                                   (self.scryfall, sealed_sim.SCRYFALL_COLLECTION, "Scryfall error 400: ")):
-            for body_error in (socket.timeout("timed out"), ConnectionResetError("reset"),
-                               http.client.IncompleteRead(b"partial")):
-                with self.subTest(message, body_error=body_error):
-                    self.network_errors([urllib.error.HTTPError(url, 400, "Bad Request", {}, BrokenBody(body_error))])
+    def test_an_empty_or_unreadable_error_body_still_shows_the_status(self):
+        # With a body the message is "... error 400: <body>" (see the test above).
+        for call, url, message in ((self.claude, sealed_sim.ANTHROPIC_URL, "Claude API error 400"),
+                                   (self.scryfall, sealed_sim.SCRYFALL_COLLECTION, "Scryfall error 400")):
+            for body in (io.BytesIO(b""), BrokenBody(socket.timeout("timed out")),
+                         BrokenBody(ConnectionResetError("reset")),
+                         BrokenBody(http.client.IncompleteRead(b"partial"))):
+                with self.subTest(message, body=getattr(body, "error", "empty")):
+                    self.network_errors([urllib.error.HTTPError(url, 400, "Bad Request", {}, body)])
                     with self.assertRaises(sealed_sim.SimError) as cm:
                         call()
                     self.assertEqual(str(cm.exception), message)

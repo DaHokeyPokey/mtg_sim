@@ -106,11 +106,12 @@ def net_error(err):
 
 
 def error_detail(err, limit):
-    """The start of an HTTP error's body; "" when reading it fails too."""
+    """": <start of the HTTP error's body>", or "" when the body is empty or reading it fails too."""
     try:
-        return err.read().decode(errors="replace")[:limit]
+        detail = err.read().decode(errors="replace")[:limit]
     except (OSError, http.client.IncompleteRead):
         return ""
+    return f": {detail}" if detail else ""
 
 
 def slim_card(card):
@@ -168,7 +169,7 @@ def fetch_card_data(entries, cache_path):
                                   "Content-Type": "application/json"})
                 break
             except urllib.error.HTTPError as err:
-                raise SimError(f"Scryfall error {err.code}: {error_detail(err, 300)}")
+                raise SimError(f"Scryfall error {err.code}{error_detail(err, 300)}")
             except (OSError, http.client.IncompleteRead) as err:  # dropped, DNS, timeout or cut-off reply
                 reason, _ = net_error(err)
                 if attempt:
@@ -306,7 +307,7 @@ def call_claude(messages, model, api_key, max_tokens=16000):
                 print(f"  API busy ({err.code}), retrying in {wait}s...")
                 time.sleep(wait)
                 continue
-            raise SimError(f"Claude API error {err.code}: {detail}")
+            raise SimError(f"Claude API error {err.code}{detail}")
         except (OSError, http.client.IncompleteRead) as err:  # dropped, DNS, timeout or cut-off reply
             reason, failed = net_error(err)
             if failed:
