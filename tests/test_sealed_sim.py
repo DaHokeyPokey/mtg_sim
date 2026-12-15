@@ -77,6 +77,8 @@ class LoadPoolTest(TempDirTest):
                 path = self.write("empty.txt", text)
                 with self.assertRaises(sealed_sim.SimError) as cm:
                     sealed_sim.load_pool(path)
+                # GUI workers catch Exception, so SimError must not be a SystemExit.
+                self.assertIsInstance(cm.exception, Exception)
                 self.assertEqual(str(cm.exception), f"No cards found in {path}")
 
 
@@ -93,6 +95,7 @@ class SimErrorTest(TempDirTest):
     def test_other_engine_errors_raise_sim_error(self):
         self.write("pools.json", '{"mine": [], "theirs": []}')
         reply = self.write("reply.txt", "no json here")
+        no_decks = self.write("no_decks.json", "{}")
         cases = {
             "forge_command": (lambda: sealed_sim.forge_command(self.dir / "missing.jar", "2g"),
                               f"Forge not found at {(self.dir / 'missing.jar').resolve()}"),
@@ -104,6 +107,9 @@ class SimErrorTest(TempDirTest):
             "cmd_import": (lambda: sealed_sim.cmd_import(
                 argparse.Namespace(out=str(self.dir), reply=str(reply))),
                            "No JSON object found in the reply file."),
+            "cmd_import_bad_decks": (lambda: sealed_sim.cmd_import(
+                argparse.Namespace(out=str(self.dir), reply=str(no_decks))),
+                                     "Ask Claude to fix the problems above, then import again."),
         }
         for name, (call, message) in cases.items():
             with self.subTest(name):
