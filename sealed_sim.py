@@ -586,13 +586,17 @@ def kill_tree(proc):
         try:
             proc.wait(timeout=_POLL_SECS)
         except subprocess.TimeoutExpired:
-            print(f"Couldn't stop Forge (process {proc.pid}); end it yourself.", file=sys.stderr)
+            try:
+                print(f"Couldn't stop Forge (process {proc.pid}); end it yourself.", file=sys.stderr)
+            except OSError:
+                pass  # best effort: stderr may be a closed pipe
 
 
-def run_batch(job, base_cmd, cwd, deck_dir, args, stopped, live):
+def run_batch(job, base_cmd, cwd, deck_dir, args, stopped, live, halt):
     """Run one batch in Forge, or reuse its log. None if the run stopped before or during the batch.
 
-    stopped() turns True when the run is ending; each Forge process started is added to live.
+    stopped() turns True when the run is ending; each Forge process started is added to live. If Forge
+    can't be stopped after its time limit, halt() stops the whole run and SimError is raised.
     """
     log_path = job["log"]
     cmd = base_cmd + ["sim", "-D", str(deck_dir.resolve()), "-d", job["first"], job["second"],
@@ -639,6 +643,12 @@ def run_batch(job, base_cmd, cwd, deck_dir, args, stopped, live):
         live.remove(proc)
     if stopped():
         return None  # it may have been killed part-way, so write no log a resume could reuse
+    if killed and proc.poll() is None:
+        # Still running: halt before this worker can start another batch beside it.
+        halt()
+        raise SimError(f"Forge (process {proc.pid}) ran past its batch time limit and couldn't be stopped, "
+                       "so the run has stopped. Once that process has ended, run sim again to resume; "
+                       "finished batches are kept.")
     text = (stdout or "") + "\n--- stderr ---\n" + (stderr or "") + ("\n--- batch timed out ---" if killed else "")
     log_path.write_text((fingerprint or "fingerprint: unavailable") + "\n" + " ".join(cmd) + "\n\n" + text,
                         encoding="utf-8")
@@ -690,7 +700,7 @@ def run_sim(plan, pairs, args, progress=None, cancel=None):
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         def finished(batch_jobs, batch_args):
             """Yield each batch's run_batch result as it finishes, until the run is cancelled."""
-            pending = {pool.submit(run_batch, job, base_cmd, cwd, deck_dir, batch_args, stopped, live)
+            pending = {pool.submit(run_batch, job, base_cmd, cwd, deck_dir, batch_args, stopped, live, ending.set)
                        for job in batch_jobs}
             while pending and not cancel.is_set():
                 # Short waits keep the main thread able to receive Ctrl+C on Windows.
