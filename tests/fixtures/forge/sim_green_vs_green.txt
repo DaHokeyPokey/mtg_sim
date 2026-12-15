@@ -1,0 +1,85 @@
+Error handling registered!
+12:33:40 [INFO ] GuiBase: ##########################################
+12:33:40 [INFO ] GuiBase: APP: Forge v.2.0.16-SNAPSHOT-11.11
+12:33:40 [INFO ] GuiBase: Java: 21.0.12 (Oracle Corporation)
+12:33:40 [INFO ] GuiBase: OS: Windows 11 10.0 amd64
+12:33:40 [INFO ] GuiBase: RAM: 2048 MB max, 24 CPUs
+12:33:40 [INFO ] GuiBase: ##########################################
+Simulation mode
+Ai(1)-Spike-Green vs Ai(2)-Spike-Green - five games of Constructed
+Mulligan: Ai(1)-Spike-Green has kept a hand of 7 cards
+Mulligan: Ai(2)-Spike-Green has kept a hand of 7 cards
+Turn: Turn 1 (Ai(1)-Spike-Green)
+Turn: Turn 2 (Ai(2)-Spike-Green)
+Turn: Turn 35 (Ai(1)-Spike-Green)
+Turn: Turn 36 (Ai(2)-Spike-Green)
+Game Outcome: Match Duration 0m : 05s
+Game Outcome: Turn 18
+Game Outcome: Ai(1)-Spike-Green has lost because life total reached 0
+Game Outcome: Ai(2)-Spike-Green has won because all opponents have lost
+Match Result: Ai(1)-Spike-Green: 0 Ai(2)-Spike-Green: 1 
+
+Game Result: Game 1 ended in 6413 ms. Ai(2)-Spike-Green has won!
+
+Mulligan: Ai(1)-Spike-Green has kept a hand of 7 cards
+Mulligan: Ai(2)-Spike-Green has kept a hand of 7 cards
+Turn: Turn 1 (Ai(1)-Spike-Green)
+Turn: Turn 2 (Ai(2)-Spike-Green)
+Turn: Turn 67 (Ai(1)-Spike-Green)
+Turn: Turn 68 (Ai(2)-Spike-Green)
+Phase: Ai(2)-Spike-Green's Untap step
+Phase: Ai(2)-Spike-Green's Upkeep step
+Phase: Ai(2)-Spike-Green's Draw step
+Player Control: Ai(1)-Spike-Green has restored control over themself
+Player Control: Ai(2)-Spike-Green has restored control over themself
+Game Outcome: Match Duration 0m : 21s
+Game Outcome: Turn 34
+Game Outcome: Ai(1)-Spike-Green has won because all opponents have lost
+Game Outcome: Ai(2)-Spike-Green has lost trying to draw cards from empty library
+Match Result: Ai(1)-Spike-Green: 1 Ai(2)-Spike-Green: 1 
+
+Game Result: Game 2 ended in 22192 ms. Ai(1)-Spike-Green has won!
+
+Mulligan: Ai(2)-Spike-Green has mulliganed down to 6 cards.
+Mulligan: Ai(2)-Spike-Green has kept a hand of 6 cards
+Mulligan: Ai(1)-Spike-Green has kept a hand of 7 cards
+Turn: Turn 1 (Ai(2)-Spike-Green)
+Turn: Turn 2 (Ai(1)-Spike-Green)
+Turn: Turn 67 (Ai(2)-Spike-Green)
+Turn: Turn 68 (Ai(1)-Spike-Green)
+Game Outcome: Match Duration 0m : 15s
+Game Outcome: Turn 34
+Game Outcome: Ai(1)-Spike-Green has lost trying to draw cards from empty library
+Game Outcome: Ai(2)-Spike-Green has won because all opponents have lost
+Match Result: Ai(1)-Spike-Green: 1 Ai(2)-Spike-Green: 2 
+
+Game Result: Game 3 ended in 15912 ms. Ai(2)-Spike-Green has won!
+
+Mulligan: Ai(1)-Spike-Green has kept a hand of 7 cards
+Mulligan: Ai(2)-Spike-Green has kept a hand of 7 cards
+Turn: Turn 1 (Ai(1)-Spike-Green)
+Turn: Turn 2 (Ai(2)-Spike-Green)
+Turn: Turn 67 (Ai(1)-Spike-Green)
+Turn: Turn 68 (Ai(2)-Spike-Green)
+Game Outcome: Match Duration 0m : 32s
+Game Outcome: Turn 34
+Game Outcome: Ai(1)-Spike-Green has won because all opponents have lost
+Game Outcome: Ai(2)-Spike-Green has lost trying to draw cards from empty library
+Match Result: Ai(1)-Spike-Green: 2 Ai(2)-Spike-Green: 2 
+
+Game Result: Game 4 ended in 32837 ms. Ai(1)-Spike-Green has won!
+
+Mulligan: Ai(2)-Spike-Green has mulliganed down to 6 cards.
+Mulligan: Ai(2)-Spike-Green has kept a hand of 6 cards
+Mulligan: Ai(1)-Spike-Green has kept a hand of 7 cards
+Turn: Turn 1 (Ai(2)-Spike-Green)
+Turn: Turn 2 (Ai(1)-Spike-Green)
+Turn: Turn 67 (Ai(2)-Spike-Green)
+Turn: Turn 68 (Ai(1)-Spike-Green)
+Game Outcome: Match Duration 0m : 27s
+Game Outcome: Turn 34
+Game Outcome: Ai(1)-Spike-Green has lost trying to draw cards from empty library
+Game Outcome: Ai(2)-Spike-Green has won because all opponents have lost
+Match Result: Ai(1)-Spike-Green: 2 Ai(2)-Spike-Green: 3 
+
+Game Result: Game 5 ended in 27971 ms. Ai(2)-Spike-Green has won!
