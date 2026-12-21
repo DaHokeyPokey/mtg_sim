@@ -50,8 +50,13 @@ DRAW_RE = re.compile(r"Game Result: Game (\d+) ended in a Draw")
 # Forge's full output (no -q) names each game's first player only here, and its length in rounds.
 FIRST_RE = re.compile(r"Turn: Turn 1 \(Ai\((\d+)\)-")
 ROUNDS_RE = re.compile(r"Game Outcome: Turn (\d+)")
+# A game Forge stopped at its time limit (-c) has this line for both players, then names one as its winner.
+WON_RE = re.compile(r"Game Outcome: (.*) has won because all opponents have lost")
+# Forge plays a card it doesn't know as a card that does nothing; only this line says so.
+UNSUPPORTED_RE = re.compile(r'An unsupported card was requested: "([^"]*)"')
 # The only lines of Forge's output a batch log keeps.
-KEEP_RE = re.compile(r"Turn: Turn 1 \(|Game Outcome:|Match Result:|Game Result:|" + DRAW_RE.pattern)
+KEEP_RE = re.compile(r"Turn: Turn 1 \(|Game Outcome:|Match Result:|Game Result:|" + DRAW_RE.pattern + "|"
+                     + UNSUPPORTED_RE.pattern)
 # Per-pair totals from run_sim. on_play/on_draw count only decided games whose first player was logged.
 # run_sim also adds "tally": a Counter of (side, won, rounds) per game with a result; side is None when no
 # first player was logged, and a draw counts as not won.
@@ -628,28 +633,28 @@ def forge_command(forge_path, java_mem):
 
 
 def parse_log(text):
-    wins = {1: 0, 2: 0}
-    for m in RESULT_RE.finditer(text):
-        seat = int(m.group(3))
-        if seat in wins:
-            wins[seat] += 1
-    return wins, len(DRAW_RE.findall(text))
+    """Wins by seat (1 and 2 only) and the number of draws."""
+    games = parse_games(text)
+    return {seat: sum(g["winner"] == seat for g in games) for seat in (1, 2)}, sum(g["winner"] is None for g in games)
 
 
 def parse_games(text):
     """Each game in order as {"first", "rounds", "winner"}: seats and a round count, None where not logged.
 
-    winner is None for a draw. Seats, not deck names: a mirror's players share one name.
+    winner is None for a draw, and for a game Forge stopped at its time limit. Seats, not deck names: a mirror's
+    players share one name.
     """
-    games, first, rounds = [], None, None
+    games, first, rounds, winners = [], None, None, set()
     for line in text.splitlines():
         if m := FIRST_RE.search(line):
             first = int(m[1])
         elif m := ROUNDS_RE.search(line):
             rounds = int(m[1])
+        elif m := WON_RE.search(line):
+            winners.add(m[1])
         elif (m := RESULT_RE.search(line)) or DRAW_RE.search(line):
-            games.append({"first": first, "rounds": rounds, "winner": int(m[3]) if m else None})
-            first = rounds = None
+            games.append({"first": first, "rounds": rounds, "winner": int(m[3]) if m and len(winners) < 2 else None})
+            first, rounds, winners = None, None, set()
     return games
 
 
@@ -764,9 +769,14 @@ def run_batch(job, base_cmd, cwd, deck_dir, args, stopped, live, halt):
     with _LAUNCH_LOCK:
         if stopped():
             return None
-        # Its own session on Mac/Linux, so kill_tree can end its whole process group (Windows ignores it).
-        proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, errors="replace", start_new_session=True)
+        try:
+            # Its own session on Mac/Linux, so kill_tree can end its whole process group (Windows ignores it).
+            proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, errors="replace", start_new_session=True)
+        except FileNotFoundError:
+            if cmd[0] != "java":
+                raise
+            raise SimError("Java wasn't found. Forge needs Java 17 or newer, installed and on the PATH.") from None
         live.append(proc)
     # Monotonic, so a wall-clock change can't shorten or stretch the batch's time limit.
     deadline = time.monotonic() + job["games"] * (args.game_timeout or 300) + 600
@@ -881,7 +891,8 @@ def finished_stats(plan, pairs, args, log_prefix="", cancel=None):
 def run_sim(plan, pairs, args, progress=None, cancel=None, log_prefix="", ready=None):
     """Play plan["mine"][i] vs plan["theirs"][j] in Forge for each (i, j) in pairs.
 
-    One test game per pair runs first; a pair whose game reports no result raises SimError.
+    One test game per pair runs first; a pair whose game reports no result raises SimError, and so does a card
+    Forge doesn't know in any test game.
     log_prefix starts every log file name, so another command's logs never overwrite or get reused as sim's.
     ready() is called once all test games have passed, before the first batch.
     progress(done_games, total_games, job, cached, eta_secs) is called after each finished batch. eta_secs is 0
@@ -922,18 +933,22 @@ def run_sim(plan, pairs, args, progress=None, cancel=None, log_prefix="", ready=
         try:
             # One game per matchup first, so a broken setup or deck fails fast instead of after hours.
             print("Checking that Forge runs and can load the decks...")
-            slowest = 0.0
+            slowest, unknown = 0.0, {}
             for job, wins, draws, secs, _, _ in finished(probes, argparse.Namespace(**{**vars(args), "fresh": True})):
+                log = job["log"].read_text(encoding="utf-8", errors="replace")
                 if sum(wins.values()) + draws == 0:
-                    tail = job["log"].read_text(encoding="utf-8", errors="replace")[-2500:]
                     raise SimError(f"Test game {plan['mine'][job['i']]['label']} vs "
                                    f"{plan['theirs'][job['j']]['label']}: "
-                                   "Forge did not report a game result. End of its output:\n\n" + tail +
-                                   "\n\nCheck the Forge path, that Java 17+ is installed, and that every card "
-                                   "in the decks exists in your Forge version.")
+                                   "Forge did not report a game result. End of its output:\n\n" + log[-2500:] +
+                                   "\n\nCheck the Forge path and that Java 17+ is installed.")
+                unknown |= dict.fromkeys(UNSUPPORTED_RE.findall(log))  # a dict: each card once, in the order seen
                 slowest = max(slowest, secs)
             if cancel.is_set():
                 return None
+            if unknown:
+                raise SimError("Forge doesn't know these cards, so it would play them as cards that do nothing: "
+                               + ", ".join(f'"{card}"' for card in unknown)
+                               + ". Check their spelling in the pool file and the deck, or update Forge.")
             print(f"  OK - one game (plus Forge start-up) took {slowest:.0f}s.")
             if ready:
                 ready()
@@ -1155,6 +1170,14 @@ def positive_int(text):
     return value
 
 
+def non_negative_int(text):
+    """argparse type for limits where 0 means none."""
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return value
+
+
 def parser():
     """The command line's parser. The desktop app takes its tests' options from it, so both play the same games."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1176,7 +1199,7 @@ def parser():
         p.add_argument("--workers", type=positive_int, default=2, help="Forge processes at once (default 2)")
         p.add_argument("--format", default="constructed",
                        help="Forge game type passed to -f (default constructed; 'sealed' also exists)")
-        p.add_argument("--game-timeout", type=int, default=300,
+        p.add_argument("--game-timeout", type=non_negative_int, default=300,
                        help="Forge's per-game time limit passed to -c (default 300)")
         p.add_argument("--java-mem", default="2g", help="Java heap per Forge process (default 2g)")
         p.add_argument("--fresh", action="store_true", help="ignore logs from earlier runs")

@@ -118,8 +118,10 @@ The app's two fonts, Cinzel and Cormorant Garamond, are included under the SIL O
 
 ## If something goes wrong
 
-- **"Forge did not report a game result"**: the script runs one test game for each matchup first (again on every resume) and shows the Forge output available for the matchup that failed. The usual causes are a wrong path, Java older than 17, or a card your Forge version doesn't have yet (update Forge).
-- **Many games with "no result"**: some games hit the time limit. Try `--game-timeout 600`.
+- **"Forge did not report a game result"**: the script runs one test game for each matchup first (again on every resume) and shows the Forge output available for the matchup that failed. The usual causes are a wrong path or Java older than 17.
+- **"Java wasn't found"**: Forge needs Java 17 or newer, installed and on the PATH. Batches that finished before are kept.
+- **"Forge doesn't know these cards"**: Forge would play a card it doesn't know as a card that does nothing, so when a test game reports one, the run stops before the first batch and names every such card. Check their spelling in the pool file and the deck, or update Forge to a build that has them.
+- **Many draws**: Forge stops a game that reaches the time limit, and it counts as a draw, which the win rates leave out (in `goldfish`, a game not won). Try `--game-timeout 600`.
 - **"Claude API request timed out" or "was cut off"**: the script retries such a call only once, because that retry can be billed again on top of the first call.
 - **Deck problems after `import`**: paste the listed problems back into the chat and ask Claude to fix the JSON.
 - **Stopping a run**: press Ctrl+C and let it finish stopping; it tries to stop every Forge it started and names any it couldn't, so you can end that process yourself. On Windows, a `java` launcher that has already exited can leave its Java running without a warning. On Mac/Linux, closing the terminal window instead can leave Forge running until its batch ends.

@@ -1,0 +1,14 @@
+Turn: Turn 1 (Ai(1)-Me1-Green)
+Turn: Turn 3 (Ai(1)-Me1-Green)
+Game Outcome: Turn 3
+Game Outcome: Ai(1)-Me1-Green has won because all opponents have lost
+Game Outcome: Ai(2)-Opp1-Green has won because all opponents have lost
+Game Result: Game 1 ended in 1101 ms. Ai(1)-Me1-Green has won!
+
+Turn: Turn 1 (Ai(2)-Opp1-Green)
+Turn: Turn 9 (Ai(2)-Opp1-Green)
+Game Outcome: Turn 9
+Game Outcome: Ai(1)-Me1-Green has lost because life total reached 0
+Game Outcome: Ai(2)-Opp1-Green has won because all opponents have lost
+Game Result: Game 2 ended in 6413 ms. Ai(2)-Opp1-Green has won!
+
