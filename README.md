@@ -10,7 +10,7 @@
 
 ## Run it
 
-Pool files can be the CSV export you already use, or a plain list like `2 Horta`.
+Pool files can be the CSV export you already use, or a plain list like `2 Horta`. A foil or etched mark at the end of a list line (`2 Tribble *F*`, `*E*`) isn't part of the name. A CSV must use commas: one with semicolons, as some versions of Excel save it, isn't recognized.
 
 **With an API key** (one command does everything):
 
@@ -63,7 +63,7 @@ uv run python -m desktop
 
 **File > Settings** has the Forge jar, the matchup folder (the parent folder that will hold one folder per matchup; pick one outside this repo) and the Claude model. They're kept for your user account, outside the repo (on Windows, in the registry under `HKEY_CURRENT_USER\Software\mtg_sim`). The API key comes from `ANTHROPIC_API_KEY`, so set that before you start the app. The app shows only whether it's set and never saves it.
 
-**New matchup** asks for a name, both pool files and optional notes for Claude. **Build decks** then makes the same Claude requests as the `build` command, billed to your API key. Keep the app open until it's done: closing it during a build loses the decks, and the request may still be billed. If a build fails, the matchup stays in the list, and you can build it again with the same or other pools, as long as it has no `plan.json` and nothing in its `decks` folder. The app never replaces decks that are there, not even ones the command line made; for new ones, make a new matchup. If other decks turn up in the matchup during a build, they stay, and the new ones are kept in a folder in it that the message names. Move that folder into the matchup folder to make it a matchup of its own.
+**New matchup** asks for a name, both pool files and optional notes for Claude. **Build decks** then makes the same Claude requests as the `build` command, billed to your API key. If any card has no text from Scryfall, the build stops before Claude is asked, so nothing is billed, and names those cards (see [If something goes wrong](#if-something-goes-wrong)). Keep the app open until it's done: closing it during a build loses the decks, and the request may still be billed. If a build fails, the matchup stays in the list, and you can build it again with the same or other pools, as long as it has no `plan.json` and nothing in its `decks` folder. The app never replaces decks that are there, not even ones the command line made; for new ones, make a new matchup. If other decks turn up in the matchup during a build, they stay, and the new ones are kept in a folder in it that the message names. Move that folder into the matchup folder to make it a matchup of its own.
 
 The **Test** tab of a matchup with decks plays one of your decks against one of theirs (full sim) or against the goldfish, one test at a time, with the number of games and Forges at once that you choose. The draw sim there needs no Forge: it shuffles a deck 10,000 times each on the play and on the draw and shows how often you can cast its spells on curve. It isn't saved.
 
@@ -120,6 +120,8 @@ The app's two fonts, Cinzel and Cormorant Garamond, are included under the SIL O
 
 - **"Forge did not report a game result"**: the script runs one test game for each matchup first (again on every resume) and shows the Forge output available for the matchup that failed. The usual causes are a wrong path, Java older than 17, or a card your Forge version doesn't have yet (update Forge).
 - **Many games with "no result"**: some games hit the time limit. Try `--game-timeout 600`.
+- **"No card text found for" a card**: Scryfall didn't find it. Check its spelling, and its set code and collector number if the line has them: a wrong number finds another card, whose text is never used. Names match without accents or capitals, and `Fire/Ice` matches `Fire // Ice`. `build` warns and still asks Claude, who then sees the card without its text. The desktop app stops before asking Claude. When no card of a pool has text, the file's format wasn't recognized, for example a CSV with semicolons.
+- **"Scryfall error"**: after a 429 (too many requests) the script waits 31 s, and after a 500, 502, 503 or 504 or a dropped connection 5 s, then sends the request once more. Other errors, such as 400, stop at once.
 - **"Claude API request timed out" or "was cut off"**: the script retries such a call only once, because that retry can be billed again on top of the first call.
 - **Deck problems after `import`**: paste the listed problems back into the chat and ask Claude to fix the JSON.
 - **Stopping a run**: press Ctrl+C and let it finish stopping; it tries to stop every Forge it started and names any it couldn't, so you can end that process yourself. On Windows, a `java` launcher that has already exited can leave its Java running without a warning. On Mac/Linux, closing the terminal window instead can leave Forge running until its batch ends.
