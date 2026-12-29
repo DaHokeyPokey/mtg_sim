@@ -182,6 +182,22 @@ class SimArgsTest(unittest.TestCase):
         args = self.parse()
         self.assertEqual((args.games, args.batch, args.workers), (1000, 50, 2))
 
+    def test_a_negative_game_timeout_is_a_parser_error_and_0_and_300_keep_the_forge_command(self):
+        for command in ("sim", "goldfish", "all"):
+            argv = [command, "--forge", "x", *(["--mine", "m", "--opp", "o"] if command == "all" else [])]
+            with self.subTest(command):
+                with mock.patch.object(sys, "stderr", io.StringIO()) as stderr, self.assertRaises(SystemExit) as cm:
+                    sealed_sim.parser().parse_args([*argv, "--game-timeout", "-1"])
+                self.assertEqual(cm.exception.code, 2)
+                self.assertIn("argument --game-timeout: must be 0 or more", stderr.getvalue())
+        job, deck_dir = {"first": "a.dck", "second": "b.dck", "games": 5}, Path("decks")
+        forge = ["java", "-Xmx2g", "-jar", "forge.jar", "sim", "-D", str(deck_dir.resolve()), "-d", "a.dck", "b.dck",
+                 "-n", "5", "-f", "constructed"]
+        for value, limit in (("0", []), ("300", ["-c", "300"])):  # 0: Forge gets no time limit
+            with self.subTest(game_timeout=value):
+                args = sealed_sim.parser().parse_args(["sim", "--forge", "x", "--game-timeout", value])
+                self.assertEqual(sealed_sim.batch_command(job, forge[:4], deck_dir, args), forge + limit)
+
     def test_goldfish_takes_sims_forge_options_with_the_same_defaults_and_checks(self):
         def parsed(command, *extra):
             argv = ["sealed_sim.py", command, "--forge", "x", *extra]
@@ -977,6 +993,11 @@ class ParseLogTest(unittest.TestCase):
     def test_no_results(self):
         self.assertEqual(sealed_sim.parse_log("Exception in thread main"), ({1: 0, 2: 0}, 0))
 
+    def test_a_game_stopped_at_the_time_limit_is_a_draw_whichever_seat_its_result_names(self):
+        for seat in (1, 2):
+            with self.subTest(seat=seat):
+                self.assertEqual(sealed_sim.parse_log(stopped_game(seat)), ({1: 0, 2: 1}, 1))
+
 
 def win(game, seat=1):
     return f"Game Result: Game {game} ended in 10 ms. Ai({seat})-Deck{seat} has won!\n"
@@ -984,6 +1005,11 @@ def win(game, seat=1):
 
 def draw(game):
     return f"Game Result: Game {game} ended in a Draw\n"
+
+
+def unsupported(card):
+    """Forge's line for a card it doesn't know."""
+    return f'An unsupported card was requested: "{card}" from "null".\n'
 
 
 def game_results(n):
@@ -1001,6 +1027,12 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "forge"
 def fixture(name):
     """A Forge 2.0.16 sample from issue #9 (full output, no -q); read_text takes an LF or CRLF checkout alike."""
     return (FIXTURES / name).read_text(encoding="utf-8")
+
+
+def stopped_game(seat=1):
+    """Issue #63's sample: game 1 stopped at the time limit, its result line naming `seat`; seat 2 wins game 2."""
+    text = fixture("sim_stopped_game.txt")
+    return text if seat == 1 else text.replace("ms. Ai(1)-Me1-Green has won!", "ms. Ai(2)-Opp1-Green has won!")
 
 
 class ParseGamesTest(unittest.TestCase):
@@ -1031,6 +1063,16 @@ class ParseGamesTest(unittest.TestCase):
             {"first": None, "rounds": None, "winner": None},  # as in a log from Forge's -q mode
             {"first": 1, "rounds": 9, "winner": 2},
         ])
+
+    def test_a_game_stopped_at_the_time_limit_is_a_draw_and_a_normal_win_stays_a_win(self):
+        # Forge names both players as winners of a game it stopped, then one of them in its result line.
+        for seat in (1, 2):
+            for newline in ("\n", "\r\n"):
+                with self.subTest(seat=seat, newline=repr(newline)):
+                    self.assertEqual(sealed_sim.parse_games(stopped_game(seat).replace("\n", newline)), [
+                        {"first": 1, "rounds": 3, "winner": None},
+                        {"first": 2, "rounds": 9, "winner": 2},
+                    ])
 
 
 class BrokenStderr(io.StringIO):
@@ -1268,6 +1310,13 @@ class RunBatchResumeTest(TempDirTest):
         self.assertEqual((wins, draws, cached), ({1: 2, 2: 1}, 1, True))
         self.assertEqual([g["winner"] for g in games], [1, 2, None, 1])
 
+    def test_a_game_stopped_at_the_time_limit_is_a_draw_and_its_batch_counts_as_finished(self):
+        self.job["games"] = 2
+        self.run_batch(script=lambda proc: stopped_game())
+        self.assertEqual(self.result[1:3], ({1: 0, 2: 1}, 1))
+        self.assertEqual(self.run_batch(), [])  # a resume doesn't play it again
+        self.assertEqual(self.result[1:3], ({1: 0, 2: 1}, 1))
+
     def test_forge_runs_without_q_and_a_log_from_the_old_q_command_runs_again(self):
         old = ["forge", "sim", "-D", str(self.decks.resolve()), "-d", "me1.dck", "opp1.dck",
                "-n", str(self.GAMES), "-f", "constructed", "-q"]
@@ -1311,6 +1360,10 @@ class RunBatchResumeTest(TempDirTest):
             "extra game 0": win(0) + game_results(self.GAMES),
             # parse_log only scores seats 1 and 2, so a seat-3 winner is a missing game.
             "winner in seat 3": win(1) + win(2, seat=2) + draw(3) + win(4, seat=3),
+            # Only a seat-1 or seat-2 result of a stopped game is a draw.
+            "stopped game naming seat 3": win(1) + win(2, seat=2) + draw(3)
+            + "Game Outcome: Ai(1)-Deck1 has won because all opponents have lost\n"
+              "Game Outcome: Ai(2)-Deck2 has won because all opponents have lost\n" + win(4, seat=3),
         }
         for name, results in cases.items():
             with self.subTest(name):
@@ -1722,9 +1775,100 @@ class RunSimTest(TempDirTest):
         self.assertTrue(message.startswith("Test game Me1 RG vs Opp2 BR: Forge did not report a game result. "
                                            "End of its output:\n\n"), message)
         self.assertIn("Card Glorpbat not found", message)
-        self.assertTrue(message.endswith("every card in the decks exists in your Forge version."), message)
+        # A card Forge doesn't know no longer fails the test game: Forge plays it as a card that does nothing.
+        self.assertTrue(message.endswith("\n\nCheck the Forge path and that Java 17+ is installed."), message)
         self.assertEqual([forge_games(p.cmd) for p in self.launches], [1, 1], "a full batch started")
         self.assertEqual(self.logs(), ["probe_m1_o1.log", "probe_m1_o2.log"])
+
+    def test_a_card_forge_doesnt_know_in_a_test_game_stops_the_run_before_the_first_batch(self):
+        cases = {  # Forge's output (stdout, stderr), and the cards named
+            "one card on stderr": ((win(1), unsupported("Gornn")), '"Gornn"'),
+            "two cards, each named once": ((win(1), unsupported("Gornn") + unsupported("Borborygmos, Enraged")
+                                            + unsupported("Gornn")), '"Gornn", "Borborygmos, Enraged"'),
+            "on stdout": ((unsupported("Gornn") + win(1), ""), '"Gornn"'),
+            "a name never runs past its line": ((win(1), 'An unsupported card was requested: "Cut off\n'
+                                                 'java.lang.Error: "x"\n' + unsupported("Gornn")), '"Gornn"'),
+        }
+        for name, (output, named) in cases.items():
+            with self.subTest(name):
+                self.launches.clear()
+                with self.assertRaises(sealed_sim.SimError) as cm:
+                    self.run_sim([(0, 0)], lambda proc: output)
+                self.assertEqual(str(cm.exception), "Forge doesn't know these cards, so it would play them as cards "
+                                                    f"that do nothing: {named}. Check their spelling in the pool "
+                                                    "file and the deck, or update Forge.")
+                self.assertEqual([forge_games(p.cmd) for p in self.launches], [1], "a full batch started")
+
+    def test_the_cards_forge_doesnt_know_are_named_from_every_test_game(self):
+        def script(proc):
+            return win(1), unsupported("Gornn" if "opp1.dck" in proc.cmd else "Blorp")
+        with self.assertRaises(sealed_sim.SimError) as cm:
+            self.run_sim([(0, 0), (0, 1)], script)
+        message = str(cm.exception)
+        self.assertEqual((message.count('"Gornn"'), message.count('"Blorp"')), (1, 1), message)
+        self.assertEqual([forge_games(p.cmd) for p in self.launches], [1, 1], "a full batch started")
+
+    UNKNOWN_GORNN = ("\n\nForge doesn't know these cards, so it would play them as cards that do nothing: \"Gornn\". "
+                     "Check their spelling in the pool file and the deck, or update Forge.")
+
+    def test_a_test_game_with_no_result_also_names_its_cards_forge_doesnt_know(self):
+        # The error after the warning is long, so the end of Forge's output shown no longer has the warning.
+        error = "java.lang.NullPointerException\n" + "".join(f"\tat forge.Step{k}\n" for k in range(500))
+        with self.assertRaises(sealed_sim.SimError) as cm:
+            self.run_sim([(0, 0)], lambda proc: ("", unsupported("Gornn") + error))
+        message = str(cm.exception)
+        self.assertTrue(message.startswith("Test game Me1 RG vs Opp1 WU: Forge did not report a game result."), message)
+        self.assertTrue(message.endswith("\n\nCheck the Forge path and that Java 17+ is installed." + self.UNKNOWN_GORNN),
+                        message[-400:])
+        self.assertEqual([forge_games(p.cmd) for p in self.launches], [1], "a full batch started")
+
+    def test_a_test_game_with_no_result_names_the_cards_earlier_test_games_found(self):
+        self.args.workers = 1
+
+        def script(proc):
+            if "opp1.dck" in proc.cmd:
+                return win(1), unsupported("Gornn")
+            time.sleep(0.2)  # so the run reads the first test game's result before this one's
+            return "java.lang.RuntimeException: Card Glorpbat not found\n"
+        with self.assertRaises(sealed_sim.SimError) as cm:
+            self.run_sim([(0, 0), (0, 1)], script)
+        message = str(cm.exception)
+        self.assertTrue(message.startswith("Test game Me1 RG vs Opp2 BR: Forge did not report a game result."), message)
+        self.assertTrue(message.endswith(self.UNKNOWN_GORNN), message)
+        self.assertEqual([forge_games(p.cmd) for p in self.launches], [1, 1], "a full batch started")
+
+    def test_a_batch_whose_log_names_a_card_forge_doesnt_know_plays_again(self):
+        # As after Forge is replaced at the same path: the test game passes and the fingerprints still match.
+        self.run_sim([(0, 0)])  # a clean test game, then two batches of 2
+        log = self.dir / "logs" / "m1_o1_b002.log"
+        log.write_text(log.read_text(encoding="utf-8") + unsupported("Gornn"), encoding="utf-8")  # in its stderr
+        self.launches.clear()
+        self.assertEqual(set(self.run_sim([(0, 0)])), {(0, 0)})
+        # The test game, then only that batch (its seats swapped): the clean one is reused.
+        self.assertEqual([(forge_games(p.cmd), first_deck(p.cmd)) for p in self.launches],
+                         [(1, "me1.dck"), (2, "opp1.dck")])
+
+    def test_a_test_game_without_unknown_cards_goes_on_to_the_batches(self):
+        script = lambda proc: (game_results(forge_games(proc.cmd)), "Upcoming set XYZ\n")  # noqa: E731
+        self.assertEqual(set(self.run_sim([(0, 0)], script)), {(0, 0)})
+        self.assertEqual([forge_games(p.cmd) for p in self.launches], [1, 2, 2])
+
+    def test_no_java_on_the_path_is_a_plain_error_and_finished_batches_stay(self):
+        (self.dir / "logs").mkdir()
+        finished = self.write("logs/m1_o1_b001.log", "a finished batch")
+
+        def no_file(cmd, **kwargs):
+            raise FileNotFoundError(2, "The system cannot find the file specified")
+        with mock.patch.object(sealed_sim.subprocess, "Popen", no_file), \
+                mock.patch("sys.stdout", new_callable=io.StringIO), self.assertRaises(sealed_sim.SimError) as cm:
+            sealed_sim.run_sim(self.plan, [(0, 0)], self.args)
+        self.assertEqual(str(cm.exception), "Java wasn't found. Forge needs Java 17 or newer, installed and on the PATH.")
+        self.assertEqual(finished.read_text(encoding="utf-8"), "a finished batch")
+        # Only a missing java is Java's fault: a Forge started on its own (forge.exe) still raises as before.
+        self.args.forge = str(self.write("forge.exe", ""))
+        with mock.patch.object(sealed_sim.subprocess, "Popen", no_file), \
+                mock.patch("sys.stdout", new_callable=io.StringIO), self.assertRaises(FileNotFoundError):
+            sealed_sim.run_sim(self.plan, [(0, 0)], self.args)
 
 
 class CmdSimTest(TempDirTest):

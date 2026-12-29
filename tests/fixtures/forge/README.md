@@ -13,6 +13,7 @@ Real output from Forge 2.0.16 (banner: `Forge v.2.0.16-SNAPSHOT-11.11`), Java 21
 | `sim_green_vs_green.txt` | `-d spike_green.dck spike_green.dck`, 5 games. Mixed winners; four games end by decking (full final turn of game 2 kept). |
 | `sim_green_vs_lands.txt` | Goldfish in seat 2, 5 games (full final turn of game 1 kept). |
 | `sim_lands_vs_red.txt` | Goldfish in seat 1, 5 games. Game 1: seat 2 plays first, and the Mulligan lines start with the other player. |
+| `sim_stopped_game.txt` | Not recorded: a trimmed log built from the lines issue #63 quotes, plus first-player lines. Game 1 is one Forge stopped at the time limit: both players "won because all opponents have lost", and its `Game Result:` line names seat 1. Game 2 is a normal game that seat 2 wins. |
 
 ## Command
 
