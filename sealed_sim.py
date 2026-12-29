@@ -53,7 +53,7 @@ ROUNDS_RE = re.compile(r"Game Outcome: Turn (\d+)")
 # A game Forge stopped at its time limit (-c) has this line for both players, then names one as its winner.
 WON_RE = re.compile(r"Game Outcome: (.*) has won because all opponents have lost")
 # Forge plays a card it doesn't know as a card that does nothing; only this line says so.
-UNSUPPORTED_RE = re.compile(r'An unsupported card was requested: "([^"]*)"')
+UNSUPPORTED_RE = re.compile(r'An unsupported card was requested: "([^"\r\n]*)"')
 # The only lines of Forge's output a batch log keeps.
 KEEP_RE = re.compile(r"Turn: Turn 1 \(|Game Outcome:|Match Result:|Game Result:|" + DRAW_RE.pattern + "|"
                      + UNSUPPORTED_RE.pattern)
@@ -653,7 +653,10 @@ def parse_games(text):
         elif m := WON_RE.search(line):
             winners.add(m[1])
         elif (m := RESULT_RE.search(line)) or DRAW_RE.search(line):
-            games.append({"first": first, "rounds": rounds, "winner": int(m[3]) if m and len(winners) < 2 else None})
+            seat = int(m[3]) if m else None
+            # A seat-3 result stays a seat-3 winner, so the cache check still sees its game as missing.
+            games.append({"first": first, "rounds": rounds,
+                          "winner": None if len(winners) > 1 and seat in (1, 2) else seat})
             first, rounds, winners = None, None, set()
     return games
 
@@ -691,8 +694,10 @@ def finished_log(job, fingerprint):
     """The text of the batch's log if a run can reuse it, else None."""
     if fingerprint and job["log"].exists():
         text = job["log"].read_text(encoding="utf-8", errors="replace")
-        # Reuse only a log from this exact batch that has a result for every game.
-        if text.partition("\n")[0] == fingerprint and has_every_game(text, job["games"]):
+        # Reuse only a log from this exact batch that has a result for every game. The fingerprint doesn't see a
+        # Forge replaced at the same path, so a log where Forge played a card it doesn't know plays again.
+        if (text.partition("\n")[0] == fingerprint and has_every_game(text, job["games"])
+                and not UNSUPPORTED_RE.search(text)):
             wins, draws = parse_log(text)
             # parse_log scores only seats 1 and 2; any other winner means a game is missing.
             if sum(wins.values()) + draws == job["games"]:
@@ -934,21 +939,25 @@ def run_sim(plan, pairs, args, progress=None, cancel=None, log_prefix="", ready=
             # One game per matchup first, so a broken setup or deck fails fast instead of after hours.
             print("Checking that Forge runs and can load the decks...")
             slowest, unknown = 0.0, {}
+
+            def unknown_cards():
+                return ("Forge doesn't know these cards, so it would play them as cards that do nothing: "
+                        + ", ".join(f'"{card}"' for card in unknown)
+                        + ". Check their spelling in the pool file and the deck, or update Forge.")
             for job, wins, draws, secs, _, _ in finished(probes, argparse.Namespace(**{**vars(args), "fresh": True})):
                 log = job["log"].read_text(encoding="utf-8", errors="replace")
+                unknown |= dict.fromkeys(UNSUPPORTED_RE.findall(log))  # a dict: each card once, in the order seen
                 if sum(wins.values()) + draws == 0:
                     raise SimError(f"Test game {plan['mine'][job['i']]['label']} vs "
                                    f"{plan['theirs'][job['j']]['label']}: "
                                    "Forge did not report a game result. End of its output:\n\n" + log[-2500:] +
-                                   "\n\nCheck the Forge path and that Java 17+ is installed.")
-                unknown |= dict.fromkeys(UNSUPPORTED_RE.findall(log))  # a dict: each card once, in the order seen
+                                   "\n\nCheck the Forge path and that Java 17+ is installed."
+                                   + ("\n\n" + unknown_cards() if unknown else ""))
                 slowest = max(slowest, secs)
             if cancel.is_set():
                 return None
             if unknown:
-                raise SimError("Forge doesn't know these cards, so it would play them as cards that do nothing: "
-                               + ", ".join(f'"{card}"' for card in unknown)
-                               + ". Check their spelling in the pool file and the deck, or update Forge.")
+                raise SimError(unknown_cards())
             print(f"  OK - one game (plus Forge start-up) took {slowest:.0f}s.")
             if ready:
                 ready()

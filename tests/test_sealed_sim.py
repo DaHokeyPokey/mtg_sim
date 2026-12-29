@@ -1007,6 +1007,11 @@ def draw(game):
     return f"Game Result: Game {game} ended in a Draw\n"
 
 
+def unsupported(card):
+    """Forge's line for a card it doesn't know."""
+    return f'An unsupported card was requested: "{card}" from "null".\n'
+
+
 def game_results(n):
     return "".join(win(g) for g in range(1, n + 1))
 
@@ -1355,6 +1360,10 @@ class RunBatchResumeTest(TempDirTest):
             "extra game 0": win(0) + game_results(self.GAMES),
             # parse_log only scores seats 1 and 2, so a seat-3 winner is a missing game.
             "winner in seat 3": win(1) + win(2, seat=2) + draw(3) + win(4, seat=3),
+            # Only a seat-1 or seat-2 result of a stopped game is a draw.
+            "stopped game naming seat 3": win(1) + win(2, seat=2) + draw(3)
+            + "Game Outcome: Ai(1)-Deck1 has won because all opponents have lost\n"
+              "Game Outcome: Ai(2)-Deck2 has won because all opponents have lost\n" + win(4, seat=3),
         }
         for name, results in cases.items():
             with self.subTest(name):
@@ -1772,12 +1781,13 @@ class RunSimTest(TempDirTest):
         self.assertEqual(self.logs(), ["probe_m1_o1.log", "probe_m1_o2.log"])
 
     def test_a_card_forge_doesnt_know_in_a_test_game_stops_the_run_before_the_first_batch(self):
-        unsupported = 'An unsupported card was requested: "{}" from "null".\n'.format
         cases = {  # Forge's output (stdout, stderr), and the cards named
             "one card on stderr": ((win(1), unsupported("Gornn")), '"Gornn"'),
             "two cards, each named once": ((win(1), unsupported("Gornn") + unsupported("Borborygmos, Enraged")
                                             + unsupported("Gornn")), '"Gornn", "Borborygmos, Enraged"'),
             "on stdout": ((unsupported("Gornn") + win(1), ""), '"Gornn"'),
+            "a name never runs past its line": ((win(1), 'An unsupported card was requested: "Cut off\n'
+                                                 'java.lang.Error: "x"\n' + unsupported("Gornn")), '"Gornn"'),
         }
         for name, (output, named) in cases.items():
             with self.subTest(name):
@@ -1791,13 +1801,52 @@ class RunSimTest(TempDirTest):
 
     def test_the_cards_forge_doesnt_know_are_named_from_every_test_game(self):
         def script(proc):
-            card = "Gornn" if "opp1.dck" in proc.cmd else "Blorp"
-            return win(1), f'An unsupported card was requested: "{card}" from "null".\n'
+            return win(1), unsupported("Gornn" if "opp1.dck" in proc.cmd else "Blorp")
         with self.assertRaises(sealed_sim.SimError) as cm:
             self.run_sim([(0, 0), (0, 1)], script)
         message = str(cm.exception)
         self.assertEqual((message.count('"Gornn"'), message.count('"Blorp"')), (1, 1), message)
         self.assertEqual([forge_games(p.cmd) for p in self.launches], [1, 1], "a full batch started")
+
+    UNKNOWN_GORNN = ("\n\nForge doesn't know these cards, so it would play them as cards that do nothing: \"Gornn\". "
+                     "Check their spelling in the pool file and the deck, or update Forge.")
+
+    def test_a_test_game_with_no_result_also_names_its_cards_forge_doesnt_know(self):
+        # The error after the warning is long, so the end of Forge's output shown no longer has the warning.
+        error = "java.lang.NullPointerException\n" + "".join(f"\tat forge.Step{k}\n" for k in range(500))
+        with self.assertRaises(sealed_sim.SimError) as cm:
+            self.run_sim([(0, 0)], lambda proc: ("", unsupported("Gornn") + error))
+        message = str(cm.exception)
+        self.assertTrue(message.startswith("Test game Me1 RG vs Opp1 WU: Forge did not report a game result."), message)
+        self.assertTrue(message.endswith("\n\nCheck the Forge path and that Java 17+ is installed." + self.UNKNOWN_GORNN),
+                        message[-400:])
+        self.assertEqual([forge_games(p.cmd) for p in self.launches], [1], "a full batch started")
+
+    def test_a_test_game_with_no_result_names_the_cards_earlier_test_games_found(self):
+        self.args.workers = 1
+
+        def script(proc):
+            if "opp1.dck" in proc.cmd:
+                return win(1), unsupported("Gornn")
+            time.sleep(0.2)  # so the run reads the first test game's result before this one's
+            return "java.lang.RuntimeException: Card Glorpbat not found\n"
+        with self.assertRaises(sealed_sim.SimError) as cm:
+            self.run_sim([(0, 0), (0, 1)], script)
+        message = str(cm.exception)
+        self.assertTrue(message.startswith("Test game Me1 RG vs Opp2 BR: Forge did not report a game result."), message)
+        self.assertTrue(message.endswith(self.UNKNOWN_GORNN), message)
+        self.assertEqual([forge_games(p.cmd) for p in self.launches], [1, 1], "a full batch started")
+
+    def test_a_batch_whose_log_names_a_card_forge_doesnt_know_plays_again(self):
+        # As after Forge is replaced at the same path: the test game passes and the fingerprints still match.
+        self.run_sim([(0, 0)])  # a clean test game, then two batches of 2
+        log = self.dir / "logs" / "m1_o1_b002.log"
+        log.write_text(log.read_text(encoding="utf-8") + unsupported("Gornn"), encoding="utf-8")  # in its stderr
+        self.launches.clear()
+        self.assertEqual(set(self.run_sim([(0, 0)])), {(0, 0)})
+        # The test game, then only that batch (its seats swapped): the clean one is reused.
+        self.assertEqual([(forge_games(p.cmd), first_deck(p.cmd)) for p in self.launches],
+                         [(1, "me1.dck"), (2, "opp1.dck")])
 
     def test_a_test_game_without_unknown_cards_goes_on_to_the_batches(self):
         script = lambda proc: (game_results(forge_games(proc.cmd)), "Upcoming set XYZ\n")  # noqa: E731
