@@ -237,8 +237,9 @@ def fetch_card_data(entries, cache_path):
             cache["by_name"][card["name"].lower()] = s
             names = (plain_name(s["name"]), plain_name(card["name"]))
             for e in batch:  # under the pool file's spelling too, but only if it's this card (not, say, Ugin for Shock)
-                if plain_name(e["name"]) in names:
-                    cache["by_name"].setdefault(e["name"].lower(), dict(s, name=e["name"]))
+                if plain_name(e["name"]) in names:  # a front face keeps its name: Forge knows the card by it
+                    spelled = s if s["name"] != card["name"] else dict(s, name=e["name"])
+                    cache["by_name"].setdefault(e["name"].lower(), spelled)
         time.sleep(0.5)  # Scryfall allows 2 requests/second to /cards/collection
 
     cache_path.write_text(json.dumps(cache, indent=1), encoding="utf-8")
@@ -249,13 +250,15 @@ NO_TEXT = "(card text not found)"
 
 
 def without_text(files, pools):
-    """A line for each card of the pools that has no text, or for a pool none of whose cards has any."""
+    """A line for each card of the pools that has no text, or for a pool none of whose cards has any: its first
+    few cards, and that its format may not be recognized."""
     lines = []
     for file, pool in zip(files, pools):
         missing = [name for name, row in pool.items() if row["card"]["text"] == NO_TEXT]
         if missing and len(missing) == len(pool):
-            lines.append(f"every card in {file}: its format wasn't recognized, for example a CSV with semicolons. "
-                         "Save it as a CSV with commas, or as a list like 2 Horta.")
+            named = ", ".join(missing[:5]) + (f" and {len(missing) - 5} more" if len(missing) > 5 else "")
+            lines.append(f"every card in {file}: {named}. Its format may not be recognized, for example a CSV with "
+                         "semicolons. If so, save it as a CSV with commas, or as a list like 2 Horta.")
         else:
             lines += [f"{name} (in {file})" for name in missing]
     return list(dict.fromkeys(lines))  # once, when both pools are the same file
@@ -536,6 +539,8 @@ def prepare_pools(mine, opp, out_dir, progress=no_progress, stop_on_unknown=Fals
     """Both pools with their card text. A card without text is a warning, or with stop_on_unknown a SimError."""
     out_dir.mkdir(parents=True, exist_ok=True)
     files = Path(mine).name, Path(opp).name
+    if files[0] == files[1] and Path(mine).resolve() != Path(opp).resolve():
+        files = str(mine), str(opp)  # two files with one name: their paths tell them apart
     mine, theirs = load_pool(mine), load_pool(opp)
     progress("pools", tuple(sum(e["qty"] for e in entries) for entries in (mine, theirs)))
     print("Fetching card text from Scryfall...")

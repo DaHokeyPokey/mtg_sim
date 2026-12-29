@@ -973,13 +973,16 @@ FIRE_ICE = scryfall_card("Fire // Ice", "", layout="split", card_faces=[
 FIRE_ICE_TEXT = "Fire deals 2 damage divided as you choose. // Tap target permanent. / Draw a card."
 VAULT = scryfall_card("Lim-Dûl's Vault", "Look at the top five cards of your library.")
 UGIN = scryfall_card("Ugin, the Spirit Dragon", "+2: Ugin deals 3 damage to any target.")
+DELVER = scryfall_card("Delver of Secrets // Insectile Aberration", "", layout="transform", card_faces=[
+    {"name": "Delver of Secrets", "mana_cost": "{U}", "oracle_text": "Look at the top card."},
+    {"name": "Insectile Aberration", "mana_cost": "", "oracle_text": "Flying"}])
 
 
 class CardLookupTest(TempDirTest):
     """Which text each pool card gets from what Scryfall (stubbed) returns for the identifiers sent."""
     # Scryfall's answer for each identifier's values. It finds a two-part card by its first part only.
     SCRYFALL = {("dka", "20"): SEANCE, ("Seance",): SEANCE, ("mh2", "290"): FIRE_ICE, ("Fire",): FIRE_ICE,
-                ("Lim-Dul's Vault",): VAULT, ("m21", "1"): UGIN}
+                ("Lim-Dul's Vault",): VAULT, ("m21", "1"): UGIN, ("isd", "51"): DELVER}
 
     def setUp(self):
         super().setUp()
@@ -1023,6 +1026,46 @@ class CardLookupTest(TempDirTest):
     def test_a_two_part_name_alone_is_looked_up_by_its_first_part(self):
         self.assertEqual(self.texts("1 Fire // Ice\n"), {"Fire // Ice": FIRE_ICE_TEXT})
         self.assertEqual(self.sent, [{"name": "Fire"}])
+
+    def test_a_card_forge_knows_by_its_front_face_keeps_that_name_in_every_spelling(self):
+        main = [{"name": "Delver of Secrets", "count": 1}, {"name": "Island", "count": 39}]
+        for spelling in ("Delver of Secrets//Insectile Aberration", "Delver of Secrets // Insectile Aberration"):
+            with self.subTest(spelling):
+                self.assertEqual(self.texts(f"1 {spelling} (ISD) 51\n"),
+                                 {"Delver of Secrets": "Look at the top card. // Flying"})
+                run = self.dir / "run"
+                pool = json.loads((run / "pools.json").read_text(encoding="utf-8"))["mine"]
+                self.assertEqual(sealed_sim.validate_deck({"main": main}, pool), [])
+                sealed_sim.write_decks({"my_decks": [{"name": "Tempo", "main": main}], "opponent_decks": []}, run)
+                self.assertIn("\n1 Delver of Secrets\n", (run / "decks" / "me1_tempo.dck").read_text(encoding="utf-8"))
+
+    def warnings(self):
+        return [line for line in self.out.getvalue().splitlines() if "WARNING" in line]
+
+    def test_a_pool_without_any_card_text_names_its_first_cards_and_says_its_format_may_not_be_recognized(self):
+        for pool, named in (("8 Forest\n1 Gornn\n", "Gornn"),
+                            ("".join(f"1 Card {c}\n" for c in "ABCDEFG"),
+                             "Card A, Card B, Card C, Card D, Card E and 2 more")):
+            with self.subTest(named):
+                self.out.truncate(0)
+                self.out.seek(0)
+                self.texts(pool)
+                self.assertEqual(self.warnings(), [
+                    f"  WARNING: no card text found for every card in mine.txt: {named}. Its format may not be "
+                    "recognized, for example a CSV with semicolons. If so, save it as a CSV with commas, "
+                    "or as a list like 2 Horta."])
+
+    def test_two_files_with_one_name_are_told_apart_and_one_file_for_both_pools_is_named_once(self):
+        for folder in ("a", "b"):
+            (self.dir / folder).mkdir()
+        a, b = (self.write(f"{folder}/pool.txt", "1 Seance\n1 Gornn\n") for folder in ("a", "b"))
+        for opp, labels in ((b, [a, b]), (a, ["pool.txt"])):
+            with self.subTest(opp=str(opp)):
+                self.out.truncate(0)
+                self.out.seek(0)
+                sealed_sim.prepare_pools(a, opp, self.dir / "run")
+                self.assertEqual(self.warnings(), [f"  WARNING: no card text found for Gornn (in {label})"
+                                                   for label in labels])
 
 
 POOL = {"Horta": {"qty": 2, "card": HORTA},

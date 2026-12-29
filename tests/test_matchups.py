@@ -1008,8 +1008,9 @@ class BuildTest(MatchupsTest):
         self.opp = self.dir / "opp.csv"
         self.opp.write_text("Quantity;Name\n2;Shock\n1;Serra Angel\n", encoding="utf-8")
         self.assertEqual(self.build(), "No card text was found for these cards, so nothing was sent to Claude:\n"
-                                       "  every card in opp.csv: its format wasn't recognized, for example a CSV with "
-                                       "semicolons. Save it as a CSV with commas, or as a list like 2 Horta.\n"
+                                       "  every card in opp.csv: Quantity;Name, 2;Shock, 1;Serra Angel. Its format may "
+                                       "not be recognized, for example a CSV with semicolons. If so, save it as a CSV "
+                                       "with commas, or as a list like 2 Horta.\n"
                                        "Correct the pool files, then build again.")
         self.assertEqual(self.requests, ["cards"])
 
