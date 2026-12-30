@@ -109,17 +109,19 @@ The app's two fonts, Cinzel and Cormorant Garamond, are included under the SIL O
 | `--workers` | 2 | `sim`, `all` and `goldfish`: Forge processes at once. Each uses about 2 GB of memory; raise it if your PC has spare cores and RAM |
 | `--batch` | 50 | `sim`, `all` and `goldfish`: games per Forge launch. Seats alternate between batches, but Forge decides who plays first in each game, so the results count games on the play and on the draw separately. For `goldfish`, `--batch 1` reduces the skew toward your deck being on the draw, but doesn't force an even split (see above) |
 | `--format` | constructed | `sim`, `all` and `goldfish`: Forge game type passed to `-f`; `sealed` also exists |
-| `--game-timeout` | 300 | `sim`, `all` and `goldfish`: Forge's per-game time limit passed to `-c` |
+| `--game-timeout` | 300 | `sim`, `all` and `goldfish`: Forge's per-game time limit in seconds, passed to `-c`; 0 or more, and 0 leaves out `-c` |
 | `--java-mem` | 2g | `sim`, `all` and `goldfish`: Java heap per Forge process |
 | `--model` | claude-opus-5-5 | `build` and `all`: use `claude-sonnet-5-5` for a cheaper build step |
 | `--notes` | | `build` and `all`: extra context for Claude, e.g. `--notes "they played mono-red last week"` |
 | `--out` | run | Every command: output folder. Use a new one per opponent |
-| `--fresh` | off | `sim`, `all` and `goldfish`: ignore earlier logs. Without it, re-running `sim` (or `goldfish`) reuses a batch only if it finished every game with the same decks and settings; logs from older versions run again once |
+| `--fresh` | off | `sim`, `all` and `goldfish`: ignore earlier logs. Without it, re-running `sim` (or `goldfish`) reuses a batch only if it finished every game with the same decks and settings and its log names no card Forge doesn't know. That check can't tell that Forge was replaced at the same path: after doing so, run with `--fresh` (desktop: **Start over**) to recompute the results |
 
 ## If something goes wrong
 
-- **"Forge did not report a game result"**: the script runs one test game for each matchup first (again on every resume) and shows the Forge output available for the matchup that failed. The usual causes are a wrong path, Java older than 17, or a card your Forge version doesn't have yet (update Forge).
-- **Many games with "no result"**: some games hit the time limit. Try `--game-timeout 600`.
+- **"Forge did not report a game result"**: the script runs one test game for each matchup first (again on every resume) and shows the Forge output available for the matchup that failed. The usual causes are a wrong path or Java older than 17.
+- **"Java wasn't found"**: Forge needs Java 17 or newer, installed and on the PATH. Batches that finished before are kept.
+- **"Forge doesn't know these cards"**: Forge would play a card it doesn't know as a card that does nothing, so when a test game reports one, the run stops before the first batch and names every such card. Check their spelling in the pool file and the deck, or update Forge to a build that has them. A batch whose log names such a card plays again on the next run, but after replacing Forge at the same path, run with `--fresh` (desktop: **Start over**) to recompute every result: logs from before this check may not have kept that line.
+- **Many draws**: Forge stops a game that reaches the time limit, and it counts as a draw, which the win rates leave out (in `goldfish`, a game not won). Try `--game-timeout 600`.
 - **"No card text found for" a card**: Scryfall didn't find it. Check its spelling, and its set code and collector number if the line has them: a wrong number finds another card, whose text is never used. Names match without accents or capitals. `Fire/Ice` matches `Fire // Ice` only once Scryfall has found the card, for example by its set code and collector number; on a line without them, write `Fire // Ice`. `build` warns and still asks Claude, who then sees the card without its text. The desktop app stops before asking Claude. When no card of a pool has text, the message names the first few and says the file's format may not be recognized, for example a CSV with semicolons. If the format is fine, check those names: a pool of basic lands and one misspelled card gets this message too.
 - **"Scryfall error"**: after a 429 (too many requests) the script waits 31 s, and after a 500, 502, 503 or 504 or a dropped connection 5 s, then sends the request once more. Other errors, such as 400, stop at once.
 - **"Claude API request timed out" or "was cut off"**: the script retries such a call only once, because that retry can be billed again on top of the first call.
