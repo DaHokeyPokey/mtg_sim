@@ -361,6 +361,26 @@ class RunTest(SimScreens):
                          ["Me2 GW Tokens, Opp2 BG Value: Not run",
                           "Me2 GW Tokens, Expected, weighted by chance: Needs both"])
 
+    def test_a_deck_with_no_chance_is_not_needed_for_the_expected_rate(self):
+        def decks():
+            decks = screens.result()
+            theirs = decks["opponent_decks"]
+            theirs.append(dict(theirs[1], name="UR Spells"))
+            for deck, chance in zip(theirs, (0.5, 0.5, 0)):
+                deck["likelihood"] = chance
+            return decks
+        shown = {"Week 5": ({(0, 0): even(60, 40)}, "Needs both with a chance"),
+                 "Week 6": ({(0, 0): even(60, 40), (0, 1): even(40, 60)}, "50.0%")}
+        for name, (stats, _) in shown.items():
+            self.add_results(self.built(name, decks()), stats)
+        self.open()
+        for name, (_, expected) in shown.items():
+            with self.subTest(name):
+                self.open_tests(name)
+                self.assertIn(f"Me1 WU Flyers, Expected, weighted by chance: {expected}",
+                              self.cells("Win rate for every pair so far"))
+                self.window.page.back_button.click()
+
     def test_games_without_a_winner_are_named_and_the_pair_is_not_run(self):
         self.path = self.built()
         self.add_results(self.path, {(0, 0): dict(sealed_sim.EMPTY_STATS, draws=1, missing=2),
@@ -920,6 +940,13 @@ class ForgeMissingTest(SimScreens):
         self.settle()
         self.assertIsNone(tab.view.findChild(look.NoticeLabel))
         self.assertTrue(tab.run_button.isEnabled())
+        self.start(tab)
+        self.assertEqual(self.sim.calls[0][2].forge, str(self.forge))
+
+    def test_a_forge_saved_with_quotes_around_it_is_found(self):
+        self.set_forge(f' "{self.forge}" ')  # saved before they were left out
+        tab = self.open_tab()
+        self.assertIsNone(tab.view.findChild(look.NoticeLabel))
         self.start(tab)
         self.assertEqual(self.sim.calls[0][2].forge, str(self.forge))
 
