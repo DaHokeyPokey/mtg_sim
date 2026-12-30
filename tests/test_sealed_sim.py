@@ -151,7 +151,8 @@ class SimErrorTest(TempDirTest):
                         f"No {self.dir / 'plan.json'}; run build (or import) first."),
             "cmd_import": (lambda: sealed_sim.cmd_import(
                 argparse.Namespace(out=str(self.dir), reply=str(reply))),
-                           "No JSON object found in the reply file."),
+                           f"No JSON object found in {reply}.\n"
+                           "Ask Claude for the whole JSON again, save it there, and import again."),
             "cmd_import_bad_decks": (lambda: sealed_sim.cmd_import(
                 argparse.Namespace(out=str(self.dir), reply=str(no_decks))),
                                      "Ask Claude to fix the problems above, then import again."),
@@ -854,6 +855,23 @@ class BuildCommandTest(TempDirTest):
         self.assertEqual(json.loads(files["claude_reply.json"]), self.result())
         self.assertIn("\n2 Horta\n", files["decks/me1_Stompy.dck"])
 
+    def test_each_reply_is_checked_once(self):
+        self.replies = [self.result(hortas=3), self.result()]
+        with mock.patch.object(sealed_sim, "validate_all", wraps=sealed_sim.validate_all) as check:
+            self.build()
+        self.assertEqual(check.call_count, 2)
+        self.assertIn("plan.json", self.files())
+
+    def test_a_deck_without_a_name_or_with_a_count_below_1_is_sent_back_to_be_fixed(self):
+        bad = self.result("Horta")
+        del bad["my_decks"][0]["name"]
+        bad["opponent_decks"][1]["main"].append({"count": -1, "name": "Mountain"})
+        self.replies = [bad, self.result()]
+        self.build()
+        self.check_requests((bad, ["My deck 1: has no name",
+                                   "Opponent deck 'Bolts': -1x \"Mountain\": every count must be at least 1"]))
+        self.assertEqual(json.loads(self.files()["claude_reply.json"]), self.result())
+
     def test_a_reply_in_plain_text_is_asked_again_for_the_decks(self):
         # The default model can't be made to use the tool, so it may answer in text and end normally.
         text_only = {"content": [{"type": "thinking", "thinking": "Hm.", "signature": "sig"},
@@ -1262,6 +1280,124 @@ class ValidateDeckTest(unittest.TestCase):
             "My deck 'Mine': \"Black Lotus\" is not in this pool",
             "Opponent decks: none submitted",
         ])
+
+    def test_a_count_below_1_is_a_problem_that_names_the_card_basic_lands_too(self):
+        for count in (-1, 0):
+            for card in ("Horta", "Plains"):
+                with self.subTest(count=count, card=card):
+                    d = deck((41, "Forest"), (count, card))
+                    self.assertEqual(sealed_sim.validate_deck(d, POOL),
+                                     [f'{count}x "{card}": every count must be at least 1'])
+
+    def test_a_count_that_is_not_a_whole_number_is_a_problem(self):
+        for count, shown in ((1.5, "1.5"), ("2", '"2"'), ("two", '"two"'), (None, "null"), (True, "true")):
+            with self.subTest(count=count):
+                d = deck((40, "Forest"), (count, "Horta"))
+                self.assertEqual(sealed_sim.validate_deck(d, POOL),
+                                 [f'"Horta": the count {shown} is not a whole number'])
+
+    def test_a_likelihood_that_is_not_a_number_is_a_problem(self):
+        for likelihood in ("60%", "0.6", True, [0.6]):
+            with self.subTest(likelihood=likelihood):
+                d = dict(deck((40, "Forest")), likelihood=likelihood)
+                self.assertEqual(sealed_sim.validate_deck(d, POOL),
+                                 [f"likelihood {json.dumps(likelihood)} is not a number (0 to 1)"])
+        for likelihood in (0, 0.25, 1, None):  # write_decks scales them, and reads None as 0
+            with self.subTest(likelihood=likelihood):
+                self.assertEqual(sealed_sim.validate_deck(dict(deck((40, "Forest")), likelihood=likelihood), POOL), [])
+
+    def test_validate_all_names_a_deck_without_a_name_by_its_place(self):
+        result = {"my_decks": [deck((40, "Forest"), name="Fine"), {"main": [{"count": 30, "name": "Forest"}]}],
+                  "opponent_decks": [deck((40, "Forest"), name="  "), deck((40, "Forest"), name=7)]}
+        self.assertEqual(sealed_sim.validate_all(result, POOL, POOL), [
+            "My deck 2: has no name",
+            "My deck 2: only 30 cards (needs at least 40)",
+            "Opponent deck 1: has no name",
+            "Opponent deck 2: has no name",
+        ])
+
+
+class ImportCommandTest(TempDirTest):
+    """import end to end: a reply it can't use ends in a plain message, exit code 1, and writes nothing."""
+    AGAIN = "Ask Claude for the whole JSON again, save it there, and import again."
+
+    def setUp(self):
+        super().setUp()
+        self.write("pools.json", json.dumps({"mine": POOL, "theirs": POOL}))
+        self.reply = self.dir / "reply.json"
+
+    def result(self):
+        def one(name, likelihood):
+            return {"name": name, "colors": "G", "likelihood": likelihood, "plan": "Stomp.",
+                    "main": [{"count": 2, "name": "horta"}, {"count": 38, "name": "Forest"}]}
+        return {"analysis": "Green is deep.", "my_decks": [one("Stompy", 0)], "opponent_decks": [one("Burn", 1)]}
+
+    def run_import(self, text=None):
+        """What import printed, and its exit code: None when it finished, else the message main() exits with."""
+        if text is not None:
+            self.reply.write_text(text, encoding="utf-8")
+        argv = ["sealed_sim.py", "import", "--out", str(self.dir), "--reply", str(self.reply)]
+        out, code = io.StringIO(), None
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stdout", out):
+            try:
+                sealed_sim.main()
+            except SystemExit as err:
+                code = err.code
+        return out.getvalue(), code
+
+    def files(self):
+        return sorted(p.relative_to(self.dir).as_posix() for p in self.dir.rglob("*") if p.is_file())
+
+    def test_a_good_reply_is_imported_as_before(self):
+        out, code = self.run_import("Here you go:\n```json\n" + json.dumps(self.result()) + "\n```\n")
+        self.assertIsNone(code)
+        self.assertEqual(out, f"\nWrote 1 of your decks and 1 opponent decks to {self.dir / 'decks'}\n"
+                              f"Read {self.dir / 'decks.md'} to review them before simulating.\n")
+        self.assertEqual(self.files(), ["decks.md", "decks/me1_Stompy.dck", "decks/opp1_Burn.dck", "plan.json",
+                                        "pools.json", "reply.json"])
+        self.assertEqual((self.dir / "decks" / "me1_Stompy.dck").read_text(encoding="utf-8"),
+                         "[metadata]\nName=Me1-Stompy\n[Main]\n2 Horta\n38 Forest\n[Sideboard]\n")
+
+    def test_a_damaged_or_missing_reply_is_a_plain_message_that_says_to_ask_again_and_writes_nothing(self):
+        whole, reply = json.dumps(self.result()), str(self.reply)
+        for case, text, start, end in (
+                ("cut off", whole[:whole.index("}") + 1], f"The JSON in {reply} is broken or cut off (", self.AGAIN),
+                ("cut off early", whole[:40], f"No JSON object found in {reply}.\n", self.AGAIN),
+                ("extra comma", whole[:-1] + ",}", f"The JSON in {reply} is broken or cut off (", self.AGAIN),
+                ("missing", None, f"Can't open {reply}: ",
+                 ".\nCheck the --reply path, or ask Claude for the whole JSON again and save it there.")):
+            with self.subTest(case):
+                self.reply.unlink(missing_ok=True)
+                out, code = self.run_import(text)
+                self.assertIsInstance(code, str)  # main() exits with a message: exit code 1
+                self.assertTrue(code.startswith(start) and code.endswith(end), code)
+                self.assertEqual(out, "")
+                self.assertEqual(self.files(), ["pools.json"] + (["reply.json"] if text else []))
+
+    def test_a_deck_without_a_name_or_with_a_count_or_likelihood_in_words_writes_no_decks(self):
+        def no_name(r):
+            del r["my_decks"][0]["name"]
+
+        def count_in_words(r):
+            r["opponent_decks"][0]["main"].append({"count": "three", "name": "Forest"})
+
+        def likelihood_in_words(r):
+            r["opponent_decks"][0]["likelihood"] = "60%"
+
+        def count_below_1(r):
+            r["my_decks"][0]["main"].append({"count": -1, "name": "Horta"})
+        for damage, problem in (
+                (no_name, "My deck 1: has no name"),
+                (count_in_words, "Opponent deck 'Burn': \"Forest\": the count \"three\" is not a whole number"),
+                (likelihood_in_words, "Opponent deck 'Burn': likelihood \"60%\" is not a number (0 to 1)"),
+                (count_below_1, "My deck 'Stompy': -1x \"Horta\": every count must be at least 1")):
+            with self.subTest(damage.__name__):
+                result = self.result()
+                damage(result)
+                out, code = self.run_import(json.dumps(result))
+                self.assertEqual(code, "Ask Claude to fix the problems above, then import again.")
+                self.assertEqual(out, f"Deck problems:\n  {problem}\n")
+                self.assertEqual(self.files(), ["pools.json", "reply.json"])
 
 
 class SlugTest(unittest.TestCase):
@@ -2194,6 +2330,18 @@ class CmdSimTest(TempDirTest):
         self.assertEqual(cm.exception.code, 130)
         self.assertEqual(err.getvalue(), "Stopped. Finished batches are kept; run sim again to resume.\n")
         report.assert_not_called()
+
+    def test_a_damaged_plan_json_is_a_plain_message_for_sim_and_goldfish(self):
+        plan = self.write("plan.json", json.dumps(self.plan)[:30])
+        for command in ("sim", "goldfish"):
+            with self.subTest(command):
+                argv = ["sealed_sim.py", command, "--forge", str(self.dir / "forge.jar"), "--out", str(self.dir)]
+                with mock.patch.object(sys, "argv", argv), self.assertRaises(SystemExit) as cm:
+                    sealed_sim.main()
+                message = cm.exception.code  # a message: exit code 1
+                self.assertTrue(message.startswith(f"{plan} is damaged (") and
+                                message.endswith("); run build (or import) again."), message)
+                self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["plan.json"])
 
 
 GOLDFISH_COLUMNS = ["my_deck", "side", "games", "wins", "not_won", "median_turns", "q1_turns", "q3_turns",
