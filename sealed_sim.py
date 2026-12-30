@@ -241,7 +241,9 @@ def fetch_card_data(entries, cache_path):
             cache["by_name"][s["name"].lower()] = s
             cache["by_name"][card["name"].lower()] = s
             names = (plain_name(s["name"]), plain_name(card["name"]))
-            for e in batch:  # under the pool file's spelling too, but only if it's this card (not, say, Ugin for Shock)
+            # Under each line's spelling too, whichever request found the card, but only if it's this card (not,
+            # say, Ugin for Shock): a line's set and number only find a card, its name says which card it is.
+            for e in todo:
                 if plain_name(e["name"]) in names:  # a front face keeps its name: Forge knows the card by it
                     spelled = s if s["name"] != card["name"] else dict(s, name=e["name"])
                     cache["by_name"].setdefault(e["name"].lower(), spelled)

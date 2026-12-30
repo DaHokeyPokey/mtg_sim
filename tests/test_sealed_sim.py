@@ -1058,6 +1058,39 @@ class CardLookupTest(TempDirTest):
     def warnings(self):
         return [line for line in self.out.getvalue().splitlines() if "WARNING" in line]
 
+    def both(self, mine, opp):
+        """{name: card text} of both pools, but the fillers, from these lines, using the cache there is."""
+        self.out.truncate(0)
+        self.out.seek(0)
+        pools = sealed_sim.prepare_pools(self.write("mine.txt", mine), self.write("opp.txt", opp), self.dir / "run")
+        return {name: row["card"]["text"] for pool in pools for name, row in pool.items()
+                if not name.startswith("Filler")}
+
+    def test_a_wrong_set_and_number_gets_the_text_of_its_name_found_by_any_line_in_any_request(self):
+        fillers = "".join(f"1 Filler {n}\n" for n in range(74))  # pushes the next pool's line into a second request
+        self.SCRYFALL = {**self.SCRYFALL, **{(f"Filler {n}",): scryfall_card(f"Filler {n}", "") for n in range(74)}}
+        wrong, right = "1 Seance (M21) 1\n", "1 Séance (DKA) 20\n"  # Scryfall returns Ugin for the wrong one
+        found = {"Seance": SEANCE["oracle_text"], "Séance": SEANCE["oracle_text"]}
+        for mine, opp, texts, warnings in (
+                (wrong, right, found, []), (right, wrong, found, []),
+                (wrong + fillers, right, found, []), (right + fillers, wrong, found, []),
+                ("1 Shock (M21) 1\n" + fillers, right, {"Shock": sealed_sim.NO_TEXT, "Séance": SEANCE["oracle_text"]},
+                 ["  WARNING: no card text found for Shock (in mine.txt)"])):
+            with self.subTest(mine=mine[:18], opp=opp):
+                shutil.rmtree(self.dir / "run", ignore_errors=True)  # no cache
+                self.sent.clear()
+                self.assertEqual(self.both(mine, opp), texts)
+                self.assertEqual(self.warnings(), warnings)
+                self.assertEqual(len(self.sent), 2 + 74 * (fillers in mine))  # one lookup per line, as before
+                self.assertEqual(self.out.getvalue().count("Scryfall: looking up"), 1 + (fillers in mine))
+
+    def test_a_wrong_set_and_number_gets_the_text_of_its_name_that_is_in_the_cache(self):
+        self.texts("1 Seance\n")  # leaves the card in the cache
+        self.sent.clear()
+        self.assertEqual(self.both("1 Seance (M21) 1\n", "1 Séance (DKA) 20\n"),
+                         {"Seance": SEANCE["oracle_text"], "Séance": SEANCE["oracle_text"]})
+        self.assertEqual((self.sent, self.warnings()), ([], []))
+
     def test_a_pool_without_any_card_text_names_its_first_cards_and_says_its_format_may_not_be_recognized(self):
         for pool, named in (("8 Forest\n1 Gornn\n", "Gornn"),
                             ("".join(f"1 Card {c}\n" for c in "ABCDEFG"),
