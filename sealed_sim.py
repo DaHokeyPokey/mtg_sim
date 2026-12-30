@@ -189,10 +189,17 @@ def plain_name(name):
 
 
 def fetch_card_data(entries, cache_path):
-    """Look up every non-basic card on Scryfall (75 per request) and cache it."""
+    """Look up every non-basic card on Scryfall (75 per request) and cache it. A damaged cache counts as none."""
     cache = {"by_id": {}, "by_name": {}}
     if cache_path.exists():
-        cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        try:
+            saved = json.loads(cache_path.read_text(encoding="utf-8"))
+        except ValueError:  # broken JSON, or not UTF-8
+            saved = None
+        if isinstance(saved, dict) and all(isinstance(saved.get(part), dict) for part in cache):
+            cache = saved
+        else:  # like the desktop app, which passes a cache on only when it's whole
+            print(f"  {cache_path.name} was damaged; looking the cards up again.")
 
     def known(e):
         return (e["id"] and e["id"] in cache["by_id"]) or e["name"].lower() in cache["by_name"]

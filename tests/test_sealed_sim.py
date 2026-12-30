@@ -956,6 +956,28 @@ class BuildCommandTest(TempDirTest):
             self.assertIn(path.name, str(cm.exception.code))
         self.assertEqual(self.calls, [])
 
+    def test_a_damaged_card_cache_is_looked_up_again_and_saved_whole(self):
+        # Like the desktop app: the same lookups as a first build, a short note, and the build goes on.
+        self.run_dir.mkdir()
+        for damaged in (b'{"by_id": {', b'{"by_id": {}}', b"[]", "{\"by_name\": {\"\xc6ther\"".encode("cp1252")):
+            with self.subTest(damaged):
+                self.calls.clear()
+                self.out.truncate(0)
+                self.out.seek(0)
+                (self.run_dir / "card_cache.json").write_bytes(damaged)
+                self.replies = [self.result()]
+                self.build()
+                self.check_requests()
+                self.assertEqual(self.out.getvalue(), (
+                    "Fetching card text from Scryfall...\n"
+                    "  card_cache.json was damaged; looking the cards up again.\n"
+                    "  Scryfall: looking up 2 cards...\n"
+                    "Asking some-model to build the decks (this can take a minute or two)...\n"
+                    "  tokens used: 200 in, 2 out\n" + self.finish_text()))
+                cache = json.loads(self.files()["card_cache.json"])
+                self.assertEqual((sorted(cache), sorted(cache["by_id"])), (["by_id", "by_name"], ["id-1", "id-2"]))
+                self.assertIn("plan.json", self.files())
+
     def old_decks(self, name):
         path = self.run_dir / name
         path.parent.mkdir(parents=True, exist_ok=True)
