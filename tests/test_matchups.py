@@ -335,7 +335,9 @@ class ListTest(MatchupsTest):
         for when, text in (((2026, 12, 19, 14, 20), "Today, 14:20"), ((2026, 12, 19, 0, 5), "Today, 00:05"),
                            ((2026, 12, 18, 23, 59), "18 December"), ((2025, 11, 9, 12, 0), "9 November 2025")):
             self.assertEqual(matchups.date_text(datetime(*when).timestamp(), NOW), text)
-        self.assertEqual(matchups.date_text(-11644473600, NOW), "")  # a year 1601 file: Windows can't convert it
+        with mock.patch.object(matchups, "datetime") as fake:  # a date this computer can't show, on any OS
+            fake.fromtimestamp.side_effect = OSError
+            self.assertEqual(matchups.date_text(-11644473600, NOW), "")
 
 
 class NameTest(MatchupsTest):
