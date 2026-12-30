@@ -790,6 +790,43 @@ class BuildTest(ScreensTest):
         self.end_build()
         self.assertEqual(texts(self.open_row().view)[:2], ["No decks yet", "Claude API error 529"])
 
+    def test_the_matchup_folder_gets_the_working_folder_in_front_and_keeps_every_part(self):
+        self.enterContext(contextlib.chdir(self.dir))
+        cwd = os.getcwd()
+        for typed, folder in (("", ""), ("matchups", os.path.join(cwd, "matchups")),
+                              ("a/b/../matchups", os.path.join(cwd, "a", "b", "..", "matchups")),  # b may be a link
+                              (f'"{self.folder}"', str(self.folder))):
+            with self.subTest(typed):
+                self.settings().setValue("matchup_folder", typed)
+                self.assertEqual(self.window.matchup_folder(), folder)
+
+    def test_a_matchup_folder_through_a_link_is_the_one_the_system_opens(self):
+        store, work = self.dir / "store", self.dir / "work"
+        for parent in (store, work):
+            (parent / "matchups" / parent.name).mkdir(parents=True)  # a matchup named after its parent
+            matchups.save_setup(parent / "matchups" / parent.name, notes="")
+        (store / "child").mkdir()
+        try:
+            os.symlink(store / "child", work / "link", target_is_directory=True)
+        except OSError as error:
+            self.skipTest(f"This system doesn't make the link: {error}")
+        typed = str(work / "link" / ".." / "matchups")
+        # Through the link on macOS and Linux, that's store's folder. Windows takes "link\.." away as text first.
+        folders = [store / "matchups", work / "matchups"]
+        [intended] = [folder for folder in folders if os.path.samefile(folder, typed)]
+        [other] = [folder for folder in folders if folder != intended]
+        self.settings().setValue("matchup_folder", typed)
+        self.window.show_list()
+        self.assertEqual([row[0] for row in self.rows()], [intended.parent.name])
+        dialog = self.new_dialog()
+        self.fill(dialog, "New one")
+        self.press_build(dialog)
+        self.wait(lambda: self.build.calls)
+        self.assertTrue((intended / "New one" / "matchup.json").is_file())
+        self.assertEqual(os.listdir(other), [other.parent.name])  # untouched
+        self.build.fail(SimError("The test is over."))
+        self.end_build()
+
     def test_a_finished_build_opens_on_my_first_deck(self):
         self.start_build()
         self.build.finish()

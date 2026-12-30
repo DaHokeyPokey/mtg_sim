@@ -1,6 +1,6 @@
 """The desktop app's main window with the list of matchups, and its dialogs."""
-import os
 from datetime import datetime
+from pathlib import Path
 
 from PySide6.QtCore import QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor
@@ -380,9 +380,11 @@ class MainWindow(QMainWindow):
 
     def matchup_folder(self):
         """The matchup folder from the settings as an absolute path, or "" if it isn't set. A matchup then has one path
-        however the folder was typed, for its build and its errors. Not resolve(): that would follow links."""
+        whether the folder was typed relative or absolute, for its build and its errors. Only the working folder is put
+        in front: resolve() would follow links, and abspath() takes "link/.." away as text, which can name another
+        folder on macOS and Linux."""
         folder = typed_path(self.new_settings().value("matchup_folder", "", str))
-        return folder and os.path.abspath(folder)
+        return folder and str(Path(folder).absolute())
 
     def open_settings(self):
         dialog = SettingsDialog(self.new_settings, self)
