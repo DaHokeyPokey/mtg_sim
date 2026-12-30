@@ -378,7 +378,7 @@ SUBMIT_CHOICE = {"type": "auto"}  # the default model rejects a forced tool_choi
 def call_claude(messages, model, api_key, max_tokens=16000, system=SYSTEM_PROMPT, tools=SUBMIT_TOOLS,
                 tool_choice=SUBMIT_CHOICE):
     """The defaults build decks: the strict submit_decks tool with tool_choice auto, so a reply may
-    still lack the call (find_tool_use raises SimError then). system is a string or a list of content
+    still lack the call (build_decks then asks again). system is a string or a list of content
     blocks; tools=None or tool_choice=None leaves that key out of the request. To turn tools off, pass
     both as None."""
     # http.client shows a header value it refuses in its error, so a bad key must never reach it.
@@ -448,18 +448,42 @@ def chat_system_prompt(my_pool, opp_pool, plan):
 
 
 def chat_turn(history, system_text, model, api_key):
-    """Send one chat turn with the same retries as deck building. Returns (reply text, usage)."""
+    """Send one chat turn with the same retries as deck building. Returns (reply text, usage). A cut-off reply ends
+    with a note that says why. SimError if it was refused, or cut off before any text."""
     system = [{"type": "text", "text": system_text, "cache_control": {"type": "ephemeral"}}]
-    resp = call_claude(history, model, api_key, max_tokens=4096, system=system, tools=None, tool_choice=None)
+    resp = call_claude(history, model, api_key, max_tokens=16000, system=system, tools=None, tool_choice=None)
     text = "".join(b["text"] for b in resp.get("content", []) if b.get("type") == "text")
+    stop = resp.get("stop_reason")
+    if stop == "refusal":  # any text before the refusal isn't an answer
+        raise SimError("Claude refused to answer this question.")
+    if stop == "max_tokens" and not text.strip():  # the limit went on thinking
+        raise SimError("Claude's reply was cut off at the length limit before it had any text.")
+    if stop == "max_tokens":
+        text += "\n\n(This reply was cut off at the length limit.)"
+    if stop == "model_context_window_exceeded" and not text.strip():
+        raise SimError("Claude's reply was cut off before it had any text, because this chat is too long for Claude.")
+    if stop == "model_context_window_exceeded":
+        text += "\n\n(This reply was cut off because this chat is too long for Claude.)"
     return text, resp.get("usage", {})
 
 
 def find_tool_use(response):
-    for block in response.get("content", []):
+    """The reply's submit_decks call, or None if Claude finished normally in text only, so it can be asked again.
+    SimError for a refused or cut-off reply, even with decks (they may be incomplete), and for any other without."""
+    stop, content = response.get("stop_reason"), response.get("content", [])
+    if stop == "refusal":
+        raise SimError("Claude refused to build these decks.")
+    if stop == "max_tokens":  # asking again would likely be cut off too, and billed again
+        raise SimError("Claude's reply was cut off at the length limit before it gave the decks. Try the build again.")
+    if stop == "model_context_window_exceeded":
+        raise SimError("Claude's reply was cut off before it gave the decks, "
+                       "because the request is too long for Claude.")
+    for block in content:
         if block.get("type") == "tool_use" and block.get("name") == "submit_decks":
             return block
-    raise SimError("Claude's reply did not contain decks:\n" + json.dumps(response)[:1000])
+    if stop == "end_turn" and any(b.get("type") == "text" and b["text"].strip() for b in content):
+        return None
+    raise SimError("Claude's reply ended without the decks. Try the build again.")
 
 
 # --------------------------------------------------------------------------- validation
@@ -582,7 +606,9 @@ def build_decks(mine, opp, out_dir, model=DEFAULT_MODEL, notes="", progress=no_p
 
     progress(step, counts) is called at each step: "pools" once both are read (counts is then how many cards each
     file lists, else None), "cards" once the card text is there, "building" before each request to Claude, and
-    "checked" once every deck fits its pool. Decks that still don't after two fixes raise a SimError with problems.
+    "checked" once every deck fits its pool. Decks that still don't after three requests raise a SimError with problems.
+    A reply that finished normally in text only is asked for the decks again, within the same three requests; any
+    other reply without decks, and a refused or cut-off one, stops (see find_tool_use).
     A card without text is a warning, or with stop_on_unknown (the app) a SimError before Claude is asked.
     """
     out_dir = Path(out_dir)
@@ -596,16 +622,24 @@ def build_decks(mine, opp, out_dir, model=DEFAULT_MODEL, notes="", progress=no_p
     for round_no in range(3):
         progress("building", None)
         resp = call_claude(messages, model, api_key)
-        block = find_tool_use(resp)
         usage = resp.get("usage", {})
         print(f"  tokens used: {usage.get('input_tokens', '?')} in, {usage.get('output_tokens', '?')} out")
+        block = find_tool_use(resp)
+        if block is None and round_no == 2:
+            raise SimError("Claude gave no decks in its last reply, after 3 requests. Try the build again.")
+        if block is None:
+            print("  No decks in Claude's reply; asking again.")
+            messages += [{"role": "assistant", "content": resp["content"]},
+                         {"role": "user", "content": "Your reply had no decks. Call submit_decks with all decks."}]
+            continue
         result = block["input"]
         (out_dir / "claude_reply.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
         problems = validate_all(result, my_pool, opp_pool)
         if not problems:
             break
         if round_no == 2:
-            raise SimError("Claude's decks still had problems after two fixes:\n  " + "\n  ".join(problems), problems)
+            raise SimError("Claude's decks still had problems after three attempts:\n  " + "\n  ".join(problems),
+                           problems)
         print("  Fixing deck problems:\n    " + "\n    ".join(problems))
         messages += [
             {"role": "assistant", "content": resp["content"]},
