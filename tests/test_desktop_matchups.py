@@ -747,6 +747,49 @@ class BuildTest(ScreensTest):
         self.assertTrue(page.build_button.isEnabled())
         self.assertNotIn(notice, texts(page.view))
 
+    def test_build_decks_during_another_build_says_so_at_once_and_saves_nothing(self):
+        refusal = "Claude is building the decks for Week 6. Only one build can run at a time."
+        self.start_build()
+        self.window.page.back_button.click()
+        go = self.hold_reads()
+        dialog = self.new_dialog()
+        self.fill(dialog, "Week 7")
+        self.type_over(dialog.my_pool, self.mine)
+        dialog.notes.setFocus()  # leaving the field starts a read, which waits
+        dialog.build_button.click()
+        self.assertEqual((dialog.error.text(), dialog.error.isVisible()), (refusal, True))  # not after the reads
+        self.assertTrue(dialog.build_button.isEnabled())
+        go.set()
+        self.wait_for_reads()
+        self.assertEqual(dialog.error.text(), refusal)  # a read that ends later keeps it
+        self.assertEqual(dialog.my_count.text(), "3 cards")
+        self.build.finish()
+        self.end_build()
+        self.assertFalse((self.folder / "Week 7").exists())
+        self.assertEqual(len(self.build.calls), 1)  # the press wasn't kept for later
+        dialog.build_button.click()
+        self.wait(lambda: len(self.build.calls) == 2)
+        self.assertEqual(self.build.calls[1][2], self.folder / "Week 7")
+
+    def test_a_build_is_found_again_when_the_matchup_folder_is_typed_another_way(self):
+        self.enterContext(contextlib.chdir(self.dir))
+        self.settings().setValue("matchup_folder", "matchups")
+        self.start_build()
+        self.build.progress("pools", (90, 1))
+        self.wait(lambda: self.steps()[0][0] == "Done")
+        self.window.page.back_button.click()
+        self.window.settings_action.trigger()
+        settings = app.activeModalWidget()
+        settings.matchup_folder.setText(str(self.folder))  # the same folder, by its absolute path
+        settings.accept()
+        page = self.open_row()
+        self.assertEqual(texts(page.view)[0], "Building the decks")  # its own build, not another matchup's
+        self.assertEqual(self.steps()[0], ("Done", "Read both pools"))
+        page.back_button.click()
+        self.build.fail(SimError("Claude API error 529"))
+        self.end_build()
+        self.assertEqual(texts(self.open_row().view)[:2], ["No decks yet", "Claude API error 529"])
+
     def test_a_finished_build_opens_on_my_first_deck(self):
         self.start_build()
         self.build.finish()

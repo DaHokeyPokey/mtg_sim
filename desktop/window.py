@@ -1,4 +1,5 @@
 """The desktop app's main window with the list of matchups, and its dialogs."""
+import os
 from datetime import datetime
 
 from PySide6.QtCore import QSettings, QSize, Qt, QTimer, Signal
@@ -202,7 +203,14 @@ class MatchupDialog(FormDialog):
             next(field for field, problem in self.problems.items() if problem).setFocus()
 
     def accept(self):
-        """Build decks: check everything, with both files read again because they may have changed since."""
+        """Build decks: check everything, with both files read again because they may have changed since. While another
+        build runs, it says so at once, and nothing is read, saved or kept for later."""
+        if build := self.building():  # asked at each press: it may have ended since
+            # One of the problems, so a pool read that ends later keeps the message. The next press forgets it.
+            self.problems[self.build_button] = (f"Claude is building the decks for {build.path.name}. Only one build "
+                                                "can run at a time.")
+            self.error.show_error("\n".join(filter(None, self.problems.values())))
+            return
         self.problems = {self.name: "", self.my_pool: "" if typed_path(self.my_pool.text()) else "Choose your pool.",
                          self.opponent_pool: "" if typed_path(self.opponent_pool.text()) else
                          "Choose the opponent's pool."}
@@ -211,9 +219,6 @@ class MatchupDialog(FormDialog):
                 matchups.new_path(self.folder, self.name.text())
             except SimError as error:
                 self.problems[self.name] = str(error)
-        if build := self.building():  # asked at each press: it may have ended since
-            self.problems[self.build_button] = (f"Claude is building the decks for {build.path.name}. Only one build "
-                                                "can run at a time.")
         self.waiting = True
         self.build_button.setEnabled(False)
         self.read_pools(self.my_pool, self.opponent_pool)
@@ -374,7 +379,10 @@ class MainWindow(QMainWindow):
         self.show_list()
 
     def matchup_folder(self):
-        return typed_path(self.new_settings().value("matchup_folder", "", str))
+        """The matchup folder from the settings as an absolute path, or "" if it isn't set. A matchup then has one path
+        however the folder was typed, for its build and its errors. Not resolve(): that would follow links."""
+        folder = typed_path(self.new_settings().value("matchup_folder", "", str))
+        return folder and os.path.abspath(folder)
 
     def open_settings(self):
         dialog = SettingsDialog(self.new_settings, self)
