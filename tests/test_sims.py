@@ -307,25 +307,45 @@ class RunTest(SimsTest):
         self.assertEqual([row["my_wins"] for row in self.rows()], ["0", "0", "0", "2"])
 
     def test_a_results_file_that_cannot_be_read_now_is_never_replaced(self):
-        self.command_line({(1, 1): decided(3, 1)})
-        before, real = self.files(), open
+        # Opening it fails once, or checking that it's a file does.
+        for target, real in (("builtins.open", open), ("os.lstat", os.lstat)):
+            with self.subTest(target):
+                self.path = self.built(target)
+                self.plan = matchups.read_plan(self.path)
+                self.command_line({(1, 1): decided(3, 1)})
+                before, failed = self.files(), []
 
-        def locked(file, *args, **kwargs):
-            if Path(file).name == "results.csv":
-                raise PermissionError(13, "Permission denied", str(file))
-            return real(file, *args, **kwargs)
-        with mock.patch("builtins.open", locked), self.assertRaises(SimError) as cm:
-            self.run_test(Test("sim", 0, 0, games=2))
-        self.assertEqual(str(cm.exception), "Every game is finished and kept, but the result couldn't be saved.\n"
-                                            "Can't open results.csv: Permission denied.")
-        for name in ("results.csv", "results.txt"):
-            self.assertEqual((self.path / name).read_bytes(), before[name])
-        # The games are all there, and Resume saves their result.
-        state = self.look_up(Test("sim", 0, 0))
-        self.assertEqual((state.finished, state.test.games, state.action), (2, 2, "resume"))
-        self.assertTrue(self.run_test(Test("sim", 0, 0, games=2)))
-        self.assertEqual([row["my_wins"] for row in self.rows()], ["2", "0", "0", "3"])
-        self.assertEqual(self.look_up(Test("sim", 0, 0)).action, "")
+                def locked(file, *args, **kwargs):
+                    if Path(file).name == "results.csv" and not failed:
+                        failed.append(file)
+                        raise PermissionError(13, "Permission denied", str(file))
+                    return real(file, *args, **kwargs)
+                with mock.patch(target, locked), self.assertRaises(SimError) as cm:
+                    self.run_test(Test("sim", 0, 0, games=2))
+                self.assertEqual(str(cm.exception), "Every game is finished and kept, but the result couldn't be "
+                                                    "saved.\nCan't open results.csv: Permission denied.")
+                for name in ("results.csv", "results.txt"):
+                    self.assertEqual((self.path / name).read_bytes(), before[name])
+                # The games are all there, and Resume saves their result.
+                state = self.look_up(Test("sim", 0, 0))
+                self.assertEqual((state.finished, state.test.games, state.action), (2, 2, "resume"))
+                self.assertTrue(self.run_test(Test("sim", 0, 0, games=2)))
+                self.assertEqual([row["my_wins"] for row in self.rows()], ["2", "0", "0", "3"])
+                self.assertEqual(self.look_up(Test("sim", 0, 0)).action, "")
+
+    def test_a_results_file_that_is_not_a_file_stops_the_save_before_either_report(self):
+        for mode, name, earlier in (("sim", "results", {(1, 1): decided(3, 1)}),
+                                    ("goldfish", "goldfish", {(1, 0): {"tally": {("on_play", True, 5): 2}}})):
+            with self.subTest(mode):
+                self.command_line(earlier, mode == "goldfish")
+                report = self.text(f"{name}.txt")
+                (self.path / f"{name}.csv").unlink()
+                (self.path / f"{name}.csv").mkdir()  # like a link, it can't be read, but it may be fine
+                with self.assertRaises(SimError) as cm:
+                    self.run_test(Test(mode, 0, games=2))
+                self.assertEqual(str(cm.exception), "Every game is finished and kept, but the result couldn't be "
+                                                    f"saved.\nCan't open {name}.csv: It's a link or not a file.")
+                self.assertEqual(self.text(f"{name}.txt"), report)
 
     def test_a_full_disk_never_leaves_half_a_results_file(self):
         self.command_line({(1, 1): decided(3, 1)})

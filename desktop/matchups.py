@@ -6,6 +6,7 @@ Anything in a folder may be missing, damaged or edited by hand.
 """
 import contextlib
 import csv
+import errno
 import json
 import ntpath
 import os
@@ -144,9 +145,10 @@ def read_rows(path, name, columns, places):
     places is {place: (what its row has in these columns, its deck files)}, in the order the engine writes them, which
     tells decks with the same name apart. Rows that don't fit them are left out. A damaged file raises any error."""
     file, rows, named = path / name, {}, {}
-    if not (info := regular_file(file)):
+    try:
+        saved = regular_file(file).st_mtime
+    except FileNotFoundError:  # only that: a results file that may be fine must not look like none to a save
         return {}
-    saved = info.st_mtime
     if saved < (path / "plan.json").stat().st_mtime:
         return {}
     with open(file, newline="", encoding="utf-8") as fh:
@@ -160,13 +162,13 @@ def read_rows(path, name, columns, places):
 
 
 def regular_file(file):
-    """The file's stat result without following a link, or None if it isn't there, is a link or isn't a regular file.
-    Opening a pipe could keep the window from opening, and a link could be to another matchup's results."""
-    try:
-        info = file.lstat()
-    except OSError:
-        return None
-    return info if stat.S_ISREG(info.st_mode) else None
+    """The file's stat result without following a link. OSError if it isn't there, or if it is a link or not a regular
+    file, which is read as damaged: opening a pipe could keep the window from opening, and a link could be to another
+    matchup's results."""
+    info = file.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(errno.EINVAL, "It's a link or not a file", str(file))
+    return info
 
 
 def unchanged_since(when, path, file):
@@ -179,13 +181,13 @@ def unchanged_since(when, path, file):
 
 def last_changed(path):
     times = [0]
-    for name in ("matchup.json", "plan.json", "claude_reply.json"):
+    for name in ("matchup.json", "plan.json", "results.csv", "goldfish.csv", "claude_reply.json"):
+        file = path / name
         try:
-            times.append((path / name).stat().st_mtime)
+            # The results files count only when the list can read them.
+            times.append((regular_file(file) if file.suffix == ".csv" else file.stat()).st_mtime)
         except OSError:
-            pass  # not there yet
-    # The results files count only when the list reads them.
-    times += [info.st_mtime for name in ("results.csv", "goldfish.csv") if (info := regular_file(path / name))]
+            pass  # not there yet, or not read
     return max(times)
 
 
