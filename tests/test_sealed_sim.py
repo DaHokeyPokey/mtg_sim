@@ -1091,6 +1091,30 @@ class CardLookupTest(TempDirTest):
                          {"Seance": SEANCE["oracle_text"], "Séance": SEANCE["oracle_text"]})
         self.assertEqual((self.sent, self.warnings()), ([], []))
 
+    VAULT_LINE = "1 Lim-Dul's Vault\n"  # a card with text, so the pool's other card is named on its own line
+
+    def test_a_name_found_before_counts_only_under_the_same_spelling(self):
+        self.texts("1 Séance (DKA) 20\n")  # leaves the card in the cache only as séance
+        self.sent.clear()
+        self.assertEqual(self.both("1 Seance (M21) 1\n" + self.VAULT_LINE, "8 Forest\n"),
+                         {"Seance": sealed_sim.NO_TEXT, "Lim-Dul's Vault": VAULT["oracle_text"]})  # not Ugin's
+        self.assertEqual(self.sent, [{"set": "m21", "collector_number": "1"}, {"name": "Lim-Dul's Vault"}])
+        self.assertEqual(self.warnings(), ["  WARNING: no card text found for Seance (in mine.txt)"])
+
+    def test_two_lines_with_one_spelling_use_the_first_lines_lookup(self):
+        wrong, right = "1 Seance (M21) 1\n", "1 Seance (DKA) 20\n"
+        for first, second, sent, text, warnings in (
+                (wrong, right, {"set": "m21", "collector_number": "1"}, sealed_sim.NO_TEXT,
+                 ["  WARNING: no card text found for Seance (in mine.txt)"]),
+                (right, wrong, {"set": "dka", "collector_number": "20"}, SEANCE["oracle_text"], [])):
+            with self.subTest(first=first):
+                shutil.rmtree(self.dir / "run", ignore_errors=True)  # no cache
+                self.sent.clear()
+                self.assertEqual(self.both(first + second + self.VAULT_LINE, "8 Forest\n"),
+                                 {"Seance": text, "Lim-Dul's Vault": VAULT["oracle_text"]})  # one row for both lines
+                self.assertEqual(self.sent, [sent, {"name": "Lim-Dul's Vault"}])
+                self.assertEqual(self.warnings(), warnings)
+
     def test_a_pool_without_any_card_text_names_its_first_cards_and_says_its_format_may_not_be_recognized(self):
         for pool, named in (("8 Forest\n1 Gornn\n", "Gornn"),
                             ("".join(f"1 Card {c}\n" for c in "ABCDEFG"),
