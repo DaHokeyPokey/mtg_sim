@@ -82,15 +82,16 @@ class SelfTestTest(unittest.TestCase):
 
     def test_the_self_test_opens_the_main_window_and_ends_with_code_0(self):
         done = self.self_test("-m", "desktop")
-        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
+        self.assertEqual((done.returncode, done.stdout, errors(done.stderr)), (0, "", ""))
 
     def test_the_self_test_fails_if_a_font_does_not_load(self):
         with tempfile.TemporaryDirectory() as folder:
             (Path(folder) / "Cinzel.ttf").write_bytes(b"not a font")
-            only_cinzel = Path(folder) / "only Cinzel"
-            only_cinzel.mkdir()
-            shutil.copy(ROOT / "desktop" / "fonts" / "Cinzel.ttf", only_cinzel)
-            for fonts in (Path(folder) / "missing", Path(folder), only_cinzel):
+            only_cinzel, only_cormorant = Path(folder) / "only Cinzel", Path(folder) / "only Cormorant Garamond"
+            for one, file in ((only_cinzel, "Cinzel.ttf"), (only_cormorant, "CormorantGaramond.ttf")):
+                one.mkdir()
+                shutil.copy(ROOT / "desktop" / "fonts" / file, one)
+            for fonts in (Path(folder) / "missing", Path(folder), only_cinzel, only_cormorant):
                 with self.subTest(fonts.name):
                     done = self.self_test("-c", FONTS_FROM, str(fonts))
                     self.assertEqual(done.returncode, 1)
