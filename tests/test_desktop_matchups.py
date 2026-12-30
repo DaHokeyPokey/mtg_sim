@@ -317,6 +317,20 @@ class MatchupListTest(ScreensTest):
         self.assertEqual(self.rows()[0][1:3], ["Tested", "See results.txt"])
         self.assertIsNone(screen.table.cellWidget(0, 2))
 
+    def test_a_matchup_folder_saved_with_quotes_around_it_is_read(self):
+        self.built()
+        self.settings().setValue("matchup_folder", f' "{self.folder}" ')  # saved before they were left out
+        self.open(folder=False)
+        self.assertEqual([row[0] for row in self.rows()], ["Week 6"])
+
+    def test_a_matchup_with_only_goldfish_results_says_so(self):
+        path = self.built()
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            sealed_sim.goldfish_report(matchups.read_plan(path), {(0, 0): {"tally": {("on_play", True, 6): 1}}}, path)
+        screen = self.open()
+        self.assertEqual(self.rows()[0][1:3], ["Tested", "Only goldfish results"])
+        self.assertIsNone(screen.table.cellWidget(0, 2))
+
     def test_a_matchup_opens_with_enter_or_a_click_and_the_list_comes_back_on_it(self):
         for name in ("Week 5", "Week 6"):
             self.built(name)
@@ -442,6 +456,19 @@ class MatchupDialogTest(ScreensTest):
         self.type_over(dialog.my_pool, self.mine)
         self.leave(dialog)
         self.assertFalse(dialog.error.isVisible())
+
+    def test_spaces_and_quotes_around_a_pool_are_left_out(self):
+        dialog = self.new_dialog()
+        self.fill(dialog, opp=f"  {self.opp} ")
+        self.type_over(dialog.my_pool, f' "{self.mine}" ')  # Windows' Copy as path puts the quotes around it
+        self.leave(dialog)
+        self.assertEqual((dialog.my_count.text(), dialog.error.text()), ("3 cards", ""))
+        self.press_build(dialog)
+        self.assertTrue(self.window.building)
+        self.wait(lambda: self.build.thread)
+        self.assertEqual(matchups.read_setup(self.folder / "Week 6"),
+                         {"my_pool": str(self.mine), "opponent_pool": str(self.opp), "notes": ""})
+        self.assertEqual(self.build.calls[0][:2], (str(self.mine), str(self.opp)))
 
     def test_a_pool_file_that_is_fixed_builds_without_choosing_it_again(self):
         self.mine.write_text("Quantity,Name\n1,Card,extra\n", encoding="utf-8")

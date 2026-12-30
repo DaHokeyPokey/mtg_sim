@@ -923,6 +923,13 @@ class ForgeMissingTest(SimScreens):
         self.start(tab)
         self.assertEqual(self.sim.calls[0][2].forge, str(self.forge))
 
+    def test_a_forge_saved_with_quotes_around_it_is_found(self):
+        self.set_forge(f' "{self.forge}" ')  # saved before they were left out
+        tab = self.open_tab()
+        self.assertIsNone(tab.view.findChild(look.NoticeLabel))
+        self.start(tab)
+        self.assertEqual(self.sim.calls[0][2].forge, str(self.forge))
+
     def test_missing_java_is_explained_and_the_draw_sim_needs_neither(self):
         self.set_forge(self.dir / "forge.jar")
         (self.dir / "forge.jar").write_text("", encoding="utf-8")

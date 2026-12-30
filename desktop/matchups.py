@@ -33,6 +33,7 @@ class Matchup(NamedTuple):
     win_rate: float | None  # of the pair tested last; None for a tested matchup if nothing tells which pair that is
     pair: str
     changed: str
+    only_goldfish: bool = False  # tested, but only against the goldfish: no full sim result
 
 
 def explain(error):
@@ -70,9 +71,13 @@ def read_matchup(path, changed):
         result = latest_result(path)
     except Exception:  # whatever is wrong with its files, the matchup stays in the list
         result = None
-    if result is None:
-        return Matchup(path, "Decks built", None, "", changed)
-    return Matchup(path, "Tested", *result, changed)
+    if result is not None:
+        return Matchup(path, "Tested", *result, changed)
+    try:
+        goldfish = goldfish_tested(path)
+    except Exception:  # the same for goldfish.csv
+        goldfish = False
+    return Matchup(path, "Tested" if goldfish else "Decks built", None, "", changed, goldfish)
 
 
 def latest_result(path):
@@ -103,6 +108,22 @@ def pair_rows(path, plan):
     return read_rows(path, "results.csv", ("my_deck", "opponent_deck"), {
         (i, j): ((me["label"], opp["label"]), [me["file"], opp["file"]])
         for i, me in enumerate(plan["mine"]) for j, opp in enumerate(plan["theirs"])})
+
+
+def goldfish_tested(path):
+    """Whether goldfish.csv has games of one of my decks as it is now, with a row for each side as the Test tab needs.
+    A damaged file raises any error."""
+    rows = goldfish_rows(path, read_plan(path))
+    games = [int(row["games"]) + int(rows[i, "on_draw"]["games"])
+             for (i, side), row in rows.items() if side == "on_play" and (i, "on_draw") in rows]
+    return max(games, default=0) > 0
+
+
+def goldfish_rows(path, plan):
+    """{(my deck, side): its row in goldfish.csv}, by the deck's place in the plan. See read_rows."""
+    return read_rows(path, "goldfish.csv", ("my_deck", "side"), {
+        (i, side): ((me["label"], side), [me["file"]]) for i, me in enumerate(plan["mine"])
+        for side in ("on_play", "on_draw")})
 
 
 def read_rows(path, name, columns, places):
@@ -136,7 +157,7 @@ def unchanged_since(when, path, file):
 
 def last_changed(path):
     times = [0]
-    for name in ("matchup.json", "plan.json", "results.csv", "claude_reply.json"):
+    for name in ("matchup.json", "plan.json", "results.csv", "goldfish.csv", "claude_reply.json"):
         try:
             times.append((path / name).stat().st_mtime)
         except OSError:

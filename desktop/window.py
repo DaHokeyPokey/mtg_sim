@@ -15,6 +15,13 @@ from desktop.matchup_page import MatchupPage, Task, add_row, has_key, heading, k
 from sealed_sim import SimError
 
 
+def typed_path(text):
+    """A path from a field or the settings without the spaces and the one pair of double quotes around it that a pasted
+    path can have: Windows' Copy as path adds the quotes."""
+    text = text.strip()
+    return text[1:-1].strip() if len(text) > 1 and text[0] == text[-1] == '"' else text
+
+
 class FormDialog(QDialog):
     """A dialog with a heading, fields, an error message, and a bar with the main button and Cancel."""
 
@@ -87,7 +94,8 @@ class SettingsDialog(FormDialog):
 
     def accept(self):
         settings = self.new_settings()  # a new one for each try: a QSettings never forgets its first error
-        values = {"forge_jar": self.forge_jar.text(), "matchup_folder": self.matchup_folder.text(),
+        values = {"forge_jar": typed_path(self.forge_jar.text()),
+                  "matchup_folder": typed_path(self.matchup_folder.text()),
                   "model": self.model.currentText().strip() or sealed_sim.DEFAULT_MODEL}
         before = {key: settings.value(key) for key in values}  # None if it wasn't saved yet
         for key, value in values.items():
@@ -156,11 +164,11 @@ class MatchupDialog(FormDialog):
     def read_pools(self, *fields):
         """Read these fields' files in the background, so a slow drive can't freeze the window. No file is fine."""
         for field in fields:
-            if field.text():
+            if pool := typed_path(field.text()):
                 read = self.reads[field] = Task()
                 read.finished.connect(self.show_pools)
-                read.start(matchups.count_cards, field.text(), self.path)
-        if not any(field.text() for field in fields):
+                read.start(matchups.count_cards, pool, self.path)
+        if not any(typed_path(field.text()) for field in fields):
             self.show_pools()
         elif self.waiting:
             self.status.setText("Reading the pools...")
@@ -194,8 +202,9 @@ class MatchupDialog(FormDialog):
 
     def accept(self):
         """Build decks: check everything, with both files read again because they may have changed since."""
-        self.problems = {self.name: "", self.my_pool: "" if self.my_pool.text() else "Choose your pool.",
-                         self.opponent_pool: "" if self.opponent_pool.text() else "Choose the opponent's pool."}
+        self.problems = {self.name: "", self.my_pool: "" if typed_path(self.my_pool.text()) else "Choose your pool.",
+                         self.opponent_pool: "" if typed_path(self.opponent_pool.text()) else
+                         "Choose the opponent's pool."}
         if not self.path:
             try:
                 matchups.new_path(self.folder, self.name.text())
@@ -216,7 +225,8 @@ class MatchupDialog(FormDialog):
 
     def save(self):
         """Save the values in the matchup's folder. A new matchup gets its folder now."""
-        self.setup = {"my_pool": self.my_pool.text(), "opponent_pool": self.opponent_pool.text(),
+        self.setup = {"my_pool": typed_path(self.my_pool.text()),
+                      "opponent_pool": typed_path(self.opponent_pool.text()),
                       "notes": self.notes.toPlainText()}
         try:
             if self.path:
@@ -304,7 +314,8 @@ class MatchupList(QWidget):
         self.table.setRowCount(0)
         self.table.setRowCount(len(rows))
         for i, row in enumerate(rows):
-            missing = "See results.txt" if row.status == "Tested" else "No result"
+            missing = ("Only goldfish results" if row.only_goldfish else
+                       "See results.txt" if row.status == "Tested" else "No result")
             for column, value, color in ((0, row.path.name, "bright_gold"), (1, row.status, "text"),
                                          (2, "" if row.pair else missing, "secondary"), (3, row.changed, "text")):
                 item = QTableWidgetItem(value)
@@ -359,7 +370,7 @@ class MainWindow(QMainWindow):
         self.show_list()
 
     def matchup_folder(self):
-        return self.new_settings().value("matchup_folder", "", str).strip()
+        return typed_path(self.new_settings().value("matchup_folder", "", str))
 
     def open_settings(self):
         dialog = SettingsDialog(self.new_settings, self)
@@ -423,7 +434,8 @@ class MainWindow(QMainWindow):
         page.tests = None
         if plan and plan["mine"]:
             tested, *last = self.tested.get(page.path, (None,))
-            page.tests = sim_tab.SimTab(page.path, plan, lambda: self.new_settings().value("forge_jar", "", str),
+            page.tests = sim_tab.SimTab(page.path, plan,
+                                        lambda: typed_path(self.new_settings().value("forge_jar", "", str)),
                                         self.testing, last if tested == plan else None)
             page.tests.start.connect(self.start_test)
             page.tests.open_settings.connect(self.open_settings)

@@ -118,7 +118,7 @@ class DesktopTest(unittest.TestCase):
         self.open_window()
         self.assertEqual(self.fields(self.open_dialog()), new)
 
-    def test_paths_are_saved_as_typed_and_looked_for_only_after_ok(self):
+    def test_paths_are_looked_for_only_after_ok(self):
         typed = [" C:/no such folder/forge.jar ", "//offline-server/matchups"]  # looking there can take a while
         with mock.patch.object(desktop_window.matchups, "list_matchups", return_value=[]) as look_there:
             dialog = self.open_dialog()
@@ -126,7 +126,20 @@ class DesktopTest(unittest.TestCase):
             look_there.assert_not_called()
             self.press(dialog, OK)
             look_there.assert_called_once()
-        self.assertEqual(self.in_use()[:2], typed)
+        self.assertEqual(self.in_use()[:2], ["C:/no such folder/forge.jar", "//offline-server/matchups"])
+
+    def test_spaces_and_quotes_around_a_path_are_not_saved(self):
+        # Windows' Copy as path puts the quotes around it.
+        for typed, saved in (('"C:/Forge 2/forge.jar"', "C:/Forge 2/forge.jar"),
+                             (' "C:/Forge 2/forge.jar"  ', "C:/Forge 2/forge.jar"),
+                             ("  C:/Forge 2/forge.jar ", "C:/Forge 2/forge.jar"),
+                             ("C:/Forge 2/forge.jar", "C:/Forge 2/forge.jar"),
+                             ('"C:/Forge 2/forge.jar', '"C:/Forge 2/forge.jar')):  # not a pair
+            with self.subTest(typed), mock.patch.object(desktop_window.matchups, "list_matchups", return_value=[]):
+                dialog = self.open_dialog()
+                self.fill(dialog, typed, typed.replace("forge.jar", "matchups"), sealed_sim.DEFAULT_MODEL)
+                self.press(dialog, OK)
+                self.assertEqual(self.in_use()[:2], [saved, saved.replace("forge.jar", "matchups")])
 
     def test_cancel_changes_nothing(self):
         dialog = self.open_dialog()

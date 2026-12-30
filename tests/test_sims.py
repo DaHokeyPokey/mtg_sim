@@ -141,12 +141,24 @@ class ResultsTest(SimsTest):
         self.assertEqual([rate for _, _, rate in sims.rates(one_side)][:2], [None, None])
         self.assertEqual(sims.headline(one_side)[0], 0.75)
 
-    def test_the_expected_rate_needs_every_pair_of_the_deck(self):
+    def test_the_expected_rate_needs_every_pair_whose_deck_has_a_chance(self):
         self.command_line({(0, 0): stats((20, 20), (20, 20)), (1, 0): stats(), (1, 1): stats()})
         self.assertIsNone(sims.expected(self.plan, self.results(), 0))
         self.command_line({(0, 0): stats((20, 20), (20, 20)), (0, 1): stats((0, 20), (0, 20))})
         self.assertEqual(sims.expected(self.plan, self.results(), 0), 0.5)
         self.assertIn("likelihood): 50.0%", self.text("results.txt"))
+        # A deck with a 0% chance can't change the number, so it needs no games. One with a chance still does.
+        plan = json.loads(self.text("plan.json"))
+        plan["theirs"][0]["likelihood"], plan["theirs"][1]["likelihood"] = 1, 0
+        (self.path / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        self.at(self.path / "plan.json", 2026, 12, 1)
+        self.plan = matchups.read_plan(self.path)
+        self.command_line({(0, 0): stats((14, 20), (10, 20))})
+        self.assertEqual(sims.expected(self.plan, self.results(), 0), sims.headline(self.results()[0, 0])[0])
+        self.assertIn("likelihood): 60.0%\n", self.text("results.txt"))
+        self.command_line({(0, 1): stats()})
+        self.assertIsNone(sims.expected(self.plan, self.results(), 0))
+        self.assertIn("likelihood): n/a", self.text("results.txt"))
 
     def test_results_older_than_the_plan_or_a_deck_are_not_shown(self):
         for mode, goldfish in (("sim", False), ("goldfish", True)):

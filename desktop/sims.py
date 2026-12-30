@@ -6,7 +6,6 @@ files, so each can go on with the other's runs. Anything in the folder may be mi
 """
 import contextlib
 import itertools
-import math
 import os
 import re
 import shutil
@@ -189,9 +188,7 @@ def read_results(path, plan, mode):
     """State.results from the files, without what is older than the decks. Raises any error if a file is damaged."""
     if mode == "sim":
         return {pair: pair_stats(row) for pair, row in matchups.pair_rows(path, plan).items()}
-    places = {(i, side): ((deck["label"], side), [deck["file"]])
-              for i, deck in enumerate(plan["mine"]) for side in SIDES}
-    rows = matchups.read_rows(path, "goldfish.csv", ("my_deck", "side"), places)
+    rows = matchups.goldfish_rows(path, plan)
     return {(i, 0): {side: goldfish_side(rows[i, side]) for side in SIDES}
             for i in range(len(plan["mine"])) if all((i, side) in rows for side in SIDES)}
 
@@ -255,12 +252,16 @@ def headline(stats):
 
 
 def expected(plan, results, mine):
-    """My deck's win rate weighted by the chance of each of their decks, or None until it has played them all."""
-    found = [results.get((mine, j)) for j in range(len(plan["theirs"]))]
-    found = [stats and headline(stats) for stats in found]
-    if not all(found):
-        return None
-    return math.fsum(rate[0] * deck["likelihood"] for rate, deck in zip(found, plan["theirs"]))
+    """My deck's win rate weighted by the chance of each of their decks, worked out as results.txt does: None while a
+    deck with a chance above 0 has no decided games. One with a 0% chance can't change the number, so it needs none."""
+    total = 0.0
+    for j, deck in enumerate(plan["theirs"]):
+        rate = (mine, j) in results and headline(results[mine, j])
+        if rate:
+            total += rate[0] * deck["likelihood"]
+        elif deck["likelihood"] > 0:
+            return None
+    return total
 
 
 # A run

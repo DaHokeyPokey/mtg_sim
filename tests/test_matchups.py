@@ -95,6 +95,15 @@ class MatchupsTest(unittest.TestCase):
             self.at(path / "logs" / name, 2026, 12, 1, hour)
         return path
 
+    def add_goldfish(self, path, decks=(0,)):
+        """Adds the engine's goldfish results for these of my decks: a win in round 6 on the play. The others have no
+        games, as when the engine didn't run them."""
+        plan = json.loads((path / "plan.json").read_text(encoding="utf-8"))
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            sealed_sim.goldfish_report(plan, {(i, 0): {"tally": {("on_play", True, 6): 1}} for i in decks}, path)
+        self.at(path / "goldfish.csv", 2026, 12, 2)
+        return path
+
     def listed(self):
         return {row.path.name: row for row in matchups.list_matchups(self.dir, NOW)}
 
@@ -207,6 +216,27 @@ class ListTest(MatchupsTest):
         (self.dir / "New decks" / "results.csv").write_text(results, encoding="utf-8")
         self.assertEqual(self.row("New decks"), ("Decks built", None, ""))
 
+    def test_goldfish_results_make_a_matchup_tested_but_only_full_sim_results_have_a_win_rate(self):
+        path = self.add_goldfish(self.built())
+        self.assertEqual(self.row(), ("Tested", None, ""))
+        self.assertTrue(self.listed()["Week 6"].only_goldfish)
+        self.add_results(path, {(0, 0): decided(9, 1)})  # both
+        self.assertEqual(self.row(), ("Tested", 0.9, "Me1 WU Flyers against Opp1 BR Aggro"))
+        self.assertFalse(self.listed()["Week 6"].only_goldfish)
+        (path / "goldfish.csv").unlink()  # only full sim results
+        self.assertEqual(self.row(), ("Tested", 0.9, "Me1 WU Flyers against Opp1 BR Aggro"))
+        self.assertFalse(self.listed()["Week 6"].only_goldfish)
+
+    def test_goldfish_results_from_before_the_decks_do_not_count(self):
+        path = self.add_goldfish(self.built())
+        self.at(path / "decks" / "me1_WU-Flyers.dck", 2026, 12, 3)  # edited since; my other deck has no games
+        self.assertEqual(self.row(), ("Decks built", None, ""))
+        self.assertFalse(self.listed()["Week 6"].only_goldfish)
+        self.add_goldfish(path, decks=(1,))
+        self.assertEqual(self.row(), ("Tested", None, ""))
+        self.at(path / "plan.json", 2026, 12, 3)
+        self.assertEqual(self.row(), ("Decks built", None, ""))
+
     def test_a_pair_with_no_decided_games_is_not_a_result(self):
         self.add_results(self.built(), {(0, 0): dict(sealed_sim.EMPTY_STATS, draws=3, missing=2)},
                     [("m1_o1_b001.log", 9)])
@@ -230,28 +260,36 @@ class ListTest(MatchupsTest):
                                           "Me1 WU Flyers,Opp1 BR Aggro,1,1,nan\n"}.items():
             path = self.built(name)
             (path / "results.csv").write_bytes(content if isinstance(content, bytes) else content.encode())
+        goldfish = {"goldfish columns": "a,b\n1,2\n", "goldfish not text": b"\xff\xfe\x00",
+                    "goldfish numbers": "my_deck,side,games,wins\nMe1 WU Flyers,on_play,x,1\n"
+                                        "Me1 WU Flyers,on_draw,1,1\n"}
+        for name, content in goldfish.items():
+            path = self.add_goldfish(self.built(name))
+            (path / "goldfish.csv").write_bytes(content if isinstance(content, bytes) else content.encode())
+        (self.dir / "Good" / "goldfish.csv").write_text("a,b\n1,2\n", encoding="utf-8")
         self.matchup("damaged setup")
         (self.dir / "damaged setup" / "matchup.json").write_text("{", encoding="utf-8")
         rows = self.listed()
-        self.assertEqual(len(rows), 14)
+        self.assertEqual(len(rows), 17)
         self.assertEqual(rows["Good"].win_rate, 0.9)
         self.assertEqual({row.status for name, row in rows.items() if name not in ("Good", "damaged setup")},
                          {"Decks built"})
         self.assertEqual(rows["damaged setup"].status, "Decks not built")
 
-    def test_last_changed_is_the_newest_of_four_files_and_sorts_the_list(self):
-        for day, name in enumerate(("matchup", "plan", "results", "claude_reply"), 2):
+    def test_last_changed_is_the_newest_of_five_files_and_sorts_the_list(self):
+        for day, name in enumerate(("matchup", "plan", "results", "goldfish", "claude_reply"), 2):
             path = self.matchup(name, matchup={}, plan={"mine": [], "theirs": []}, claude_reply={})
-            (path / "results.csv").write_text("", encoding="utf-8")
+            for table in ("results.csv", "goldfish.csv"):
+                (path / table).write_text("", encoding="utf-8")
             for file in path.iterdir():
                 self.at(file, 2026, 12, 1)
-            self.at(path / ("results.csv" if name == "results" else f"{name}.json"), 2026, 12, day)
-            (path / "pools.json").write_text("{}", encoding="utf-8")  # newer, but not one of the four
+            self.at(path / (f"{name}.csv" if name in ("results", "goldfish") else f"{name}.json"), 2026, 12, day)
+            (path / "pools.json").write_text("{}", encoding="utf-8")  # newer, but not one of the five
         rows = matchups.list_matchups(self.dir, NOW)
         self.assertEqual([(row.path.name, row.changed) for row in rows],
-                         [("claude_reply", "5 December"), ("results", "4 December"), ("plan", "3 December"),
-                          ("matchup", "2 December")])
-        for file in ("matchup.json", "plan.json", "results.csv", "claude_reply.json"):
+                         [("claude_reply", "6 December"), ("goldfish", "5 December"), ("results", "4 December"),
+                          ("plan", "3 December"), ("matchup", "2 December")])
+        for file in ("matchup.json", "plan.json", "results.csv", "goldfish.csv", "claude_reply.json"):
             (self.dir / "plan" / file).unlink()
         self.assertEqual(self.listed()["plan"].changed, "")  # only pools.json is left
 
