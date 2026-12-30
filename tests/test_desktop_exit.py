@@ -46,6 +46,12 @@ sys.exit(code)
 """
 
 
+def errors(stderr):
+    """What the app wrote to stderr, less the warning that Qt's offscreen plugin gives on every OS when a window's size
+    limits change. Windows usually sends Qt's warnings to the debugger instead, so it shows on Linux."""
+    return stderr.replace("This plugin does not support propagateSizeHints()\n", "")
+
+
 @unittest.skipUnless(importlib.util.find_spec("PySide6"), "PySide6 isn't installed")
 class ExitTest(unittest.TestCase):
     def test_leaving_during_a_build_ends_the_app_at_once_without_a_crash(self):
@@ -53,7 +59,7 @@ class ExitTest(unittest.TestCase):
             with self.subTest(name), tempfile.TemporaryDirectory() as folder:
                 done = subprocess.run([sys.executable, "-c", APP, folder, str(pause)], cwd=ROOT, capture_output=True,
                                       text=True, timeout=60, env=dict(os.environ, QT_QPA_PLATFORM="offscreen"))
-                self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "left True\n", ""))
+                self.assertEqual((done.returncode, done.stdout, errors(done.stderr)), (0, "left True\n", ""))
 
 
 # Runs python -m desktop --self-test with the fonts from the folder in argv[1].
