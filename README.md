@@ -121,7 +121,7 @@ The app's two fonts, Cinzel and Cormorant Garamond, are included under the SIL O
 GitHub runs `.github/workflows/ci.yml` on every pull request and on every push to `nightly` and `main`, with Python 3.15:
 
 - **Engine**, on Ubuntu and Windows: with nothing installed, it runs the tests (the desktop tests skip), compiles `sealed_sim.py` and `drawsim.py`, and shows `--help` for the script and each command.
-- **Desktop**, on Windows only until the desktop tests' Linux failures (#80) are fixed: `uv sync --locked` installs PySide6 from `uv.lock`, then the tests run again with the desktop tests, offscreen.
+- **Desktop**, on Ubuntu and Windows: `uv sync --locked` installs PySide6 from `uv.lock`, then the tests run again with the desktop tests, offscreen.
 
 It needs no secrets: the tests never call Claude, Scryfall or Forge. Each week Dependabot (`.github/dependabot.yml`) checks the workflow's actions and opens a pull request to `nightly` for any that has a new version.
 
@@ -148,7 +148,7 @@ It needs no secrets: the tests never call Claude, Scryfall or Forge. Each week D
 - `nightly` is the default branch. Start each change on a `feature/<n>-<slug>` branch made from `nightly` (`<n>` is the issue number, e.g. `feature/74-nightly-branch`) and open its pull request against `nightly`. Pull requests are merged with a merge commit.
 - `main` holds releases. A release pull request merges `nightly` into `main`, only with the owner's OK.
 - An urgent fix goes on a `hotfix/<n>-<slug>` branch made from `main` and is merged into `main`. Then `main` is merged into `nightly`.
-- A ruleset protects `main`: changes reach it only through a pull request merged with a merge commit, after the checks Engine (ubuntu-latest), Engine (windows-latest) and Desktop (windows-latest) pass, and it can't be force-pushed or deleted. The rest (feature branches into `nightly`, hotfix branches) is a convention.
+- A ruleset protects `main`: changes reach it only through a pull request merged with a merge commit, after the checks Engine (ubuntu-latest), Engine (windows-latest), Desktop (ubuntu-latest) and Desktop (windows-latest) pass, and it can't be force-pushed or deleted. The rest (feature branches into `nightly`, hotfix branches) is a convention.
 
 ### Releases
 
