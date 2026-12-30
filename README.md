@@ -140,3 +140,13 @@ The app's two fonts, Cinzel and Cormorant Garamond, are included under the SIL O
 - `main` holds releases. A release pull request merges `nightly` into `main`, only with the owner's OK.
 - An urgent fix goes on a `hotfix/<n>-<slug>` branch made from `main` and is merged into `main`. Then `main` is merged into `nightly`.
 - Nothing enforces this (the repository is private, on GitHub's free plan): it's a convention.
+
+### Releases
+
+Versions follow semver, still at 0.x, and live in `pyproject.toml` (`[project].version`). A release is the source only, and there is no fixed schedule.
+
+1. On a branch made from `nightly`, bump the version in `pyproject.toml`, then run `uv lock` so `uv.lock` follows it. Merge it into `nightly` as usual.
+2. Open the release pull request, `nightly` into `main`, and merge it only with the owner's OK.
+3. Tag `main`'s merge commit with the new version and push the tag: `git tag vX.Y.Z <merge commit>`, then `git push origin vX.Y.Z`.
+4. Check the release on GitHub. The tag's workflow makes it, with generated notes, and fails without one if the tag doesn't match the version in `pyproject.toml`.
+5. Bring `nightly` up to date with `main`: merge `main` into `nightly`.
