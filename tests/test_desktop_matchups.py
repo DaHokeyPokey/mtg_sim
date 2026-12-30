@@ -667,12 +667,85 @@ class BuildTest(ScreensTest):
         self.assertIn("Claude is building the decks", self.announced())
         self.assertEqual(texts(page.list).count("None yet"), 2)
         self.assert_text_fits(page)
-        self.assertFalse(page.back_button.isEnabled())
+        self.assertTrue(page.back_button.isEnabled())
         self.window.settings_action.trigger()  # the window still answers while the build thread waits
         self.assertIsInstance(app.activeModalWidget(), desktop_window.SettingsDialog)
         app.activeModalWidget().reject()
         self.build.progress("checked")
         self.wait(lambda: self.steps()[-1] == ("Done", "Checked every deck against its pool"))
+
+    def test_a_build_goes_on_when_its_page_is_left(self):
+        self.start_build()
+        self.window.page.back_button.click()
+        self.assertIsNone(self.window.page)
+        self.assertEqual(self.rows()[0][:2], ["Week 6", "Decks not built"])
+        self.window.close()  # it still asks first
+        question = app.activeModalWidget()
+        self.assertIsInstance(question, QMessageBox)
+        question.button(QMessageBox.StandardButton.Cancel).click()
+        self.build.finish()
+        self.end_build()
+        self.assertIsNone(self.window.page)  # the list stays, with the new status
+        self.assertEqual(self.rows()[0][:2], ["Week 6", "Decks built"])
+        self.assertIn("The decks for Week 6 are built", self.announced())
+        self.assertEqual(texts(self.open_row().view)[0], "Me1 WU Flyers")
+
+    def test_a_build_that_fails_after_its_page_was_left_says_why_when_it_opens(self):
+        self.start_build()
+        self.window.page.back_button.click()
+        self.build.fail(SimError("Claude API error 529"))
+        self.end_build()
+        self.assertIsNone(self.window.page)
+        self.assertIsNone(app.activeModalWidget())  # no pop-up
+        self.assertEqual(self.rows()[0][:2], ["Week 6", "Decks not built"])
+        self.assertIn("The decks for Week 6 could not be built", self.announced())
+        self.assertEqual(texts(self.open_row().view)[:2], ["No decks yet", "Claude API error 529"])
+
+    def test_a_matchup_opened_again_during_its_build_shows_how_far_it_is(self):
+        self.start_build()
+        self.build.progress("pools", (90, 1))
+        self.build.progress("cards")
+        self.wait(lambda: self.steps()[1][0] == "Done")
+        self.window.page.back_button.click()
+        self.assertIsNone(self.window.page)
+        page = self.open_row()
+        self.assertEqual(self.steps(), [
+            ("Done", "Read both pools"), ("Done", "Got the card text from Scryfall"),
+            ("In progress", "Claude is building the decks"), ("Not started", "Check every deck against its pool")])
+        self.assertIn("My pool: 90 cards. Their pool: 1 card.", texts(page.view))
+        self.assertIn("You can chat once the decks are built.", texts(page))
+        self.build.progress("checked")  # it keeps following the build
+        self.wait(lambda: self.steps()[-1] == ("Done", "Checked every deck against its pool"))
+        self.build.finish()
+        self.end_build()
+        self.assertEqual(texts(self.window.page.view)[0], "Me1 WU Flyers")
+
+    def test_only_one_build_runs_at_a_time(self):
+        other = self.folder / "Week 7"
+        other.mkdir()
+        matchups.save_setup(other, my_pool=str(self.mine), opponent_pool=str(self.opp), notes="")
+        self.start_build()
+        self.window.page.back_button.click()
+        self.assertIsNone(self.window.page)
+        page = self.open_row(self.window.list.paths.index(other))
+        notice = "Claude is building the decks for Week 6\nOnly one build can run at a time."
+        self.assertIn(notice, texts(page.view))
+        self.assertFalse(page.build_button.isEnabled())
+        page.change_button.click()
+        dialog = self.dialog()
+        dialog.build_button.click()
+        self.wait(lambda: not dialog.waiting)
+        self.assertTrue(dialog.isVisible())
+        self.assertEqual(dialog.error.text(),
+                         "Claude is building the decks for Week 6. Only one build can run at a time.")
+        self.assertEqual(len(self.build.calls), 1)
+        dialog.reject()
+        self.build.finish()
+        self.end_build()
+        page = self.window.page
+        self.assertEqual(page.path, other)  # opened again, with Build again on
+        self.assertTrue(page.build_button.isEnabled())
+        self.assertNotIn(notice, texts(page.view))
 
     def test_a_finished_build_opens_on_my_first_deck(self):
         self.start_build()
