@@ -689,7 +689,7 @@ class BuildTest(ScreensTest):
     def test_deck_problems_are_listed_with_build_again(self):
         problems = ['My deck \'<b>Flyers</b>\': 3x "Serra Angel" but the pool only has 2',
                     "Opponent deck 'BR Aggro': only 39 cards (needs at least 40)"]
-        title = "Claude's decks still had problems after two fixes"
+        title = "Claude's decks still had problems after three attempts"
         page = self.fail_build(SimError(f"{title}:\n  " + "\n  ".join(problems), problems))
         message = f"{title}\n• " + "\n• ".join(problems)
         shown = texts(page.view)

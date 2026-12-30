@@ -685,17 +685,30 @@ class DeckBuildingCliTest(TempDirTest):
         self.assertNotIn(self.KEY, json.dumps([payload for payload, _ in self.calls]) + cm.exception.code
                          + self.out.getvalue() + self.err.getvalue() + written)
 
-    def test_a_refused_or_cut_off_reply_without_decks_stops_at_once_in_plain_words(self):
+    def test_a_reply_without_decks_that_asking_again_cannot_fix_stops_at_once_in_plain_words(self):
         refused = "Claude refused to build these decks."
         cut_off = "Claude's reply was cut off at the length limit before it gave the decks. Try the build again."
+        too_long = "Claude's reply was cut off before it gave the decks, because the request is too long for Claude."
+        ended = "Claude's reply ended without the decks. Try the build again."
+        text = {"type": "text", "text": "My pool has"}
+        thinking = {"type": "thinking", "thinking": "Hm.", "signature": "sig"}
         for stop, content, message in (
                 ("refusal", [], refused),
                 ("refusal", [{"type": "text", "text": "I can't"}], refused),
-                ("max_tokens", [{"type": "text", "text": "My pool has"}], cut_off),
-                ("max_tokens", [{"type": "thinking", "thinking": "Hm.", "signature": "sig"}], cut_off)):
+                ("max_tokens", [text], cut_off),
+                ("max_tokens", [thinking], cut_off),
+                ("model_context_window_exceeded", [text], too_long),
+                ("model_context_window_exceeded", [], too_long),
+                ("end_turn", [], ended),  # asked again, it would be an empty turn, which the API refuses
+                ("end_turn", [thinking, {"type": "text", "text": " \n"}], ended),
+                ("end_turn", [thinking], ended),
+                (None, [text], ended),  # no stop_reason
+                ("pause_turn", [text], ended)):  # one the build doesn't expect
             with self.subTest(stop=stop, content=content):
                 self.calls.clear()
-                self.reply = {"content": content, "stop_reason": stop, "usage": {"input_tokens": 10, "output_tokens": 5}}
+                self.reply = {"content": content, "usage": {"input_tokens": 10, "output_tokens": 5}}
+                if stop:
+                    self.reply["stop_reason"] = stop
                 with self.assertRaises(SystemExit) as cm:
                     self.run_build()
                 self.assertEqual((cm.exception.code, len(self.calls)), (message, 1))
@@ -858,13 +871,47 @@ class BuildCommandTest(TempDirTest):
                          + "  tokens used: 300 in, 3 out\n" + self.finish_text())
         self.assertEqual(json.loads(self.files()["claude_reply.json"]), self.result())
 
+    def test_a_refused_or_cut_off_reply_stops_even_with_decks_and_saves_nothing(self):
+        # Its submit_decks call may be incomplete, and fixing it would be billed again.
+        for stop, message in (
+                ("refusal", "Claude refused to build these decks."),
+                ("max_tokens", "Claude's reply was cut off at the length limit before it gave the decks. "
+                               "Try the build again."),
+                ("model_context_window_exceeded",
+                 "Claude's reply was cut off before it gave the decks, because the request is too long for Claude.")):
+            for decks in (self.result(opp_forests=38), self.result()):
+                with self.subTest(stop=stop, decks=decks):
+                    self.calls.clear()
+                    self.replies = [{"content": [{"type": "tool_use", "id": "call-1", "name": "submit_decks",
+                                                  "input": decks}],
+                                     "stop_reason": stop, "usage": {"input_tokens": 10, "output_tokens": 5}}]
+                    steps, error = self.build_decks()
+                    self.assertEqual(str(error), message)
+                    self.assertEqual([url for url, *_ in self.calls].count(sealed_sim.ANTHROPIC_URL), 1)
+                    self.assertEqual(sorted(self.files()), ["card_cache.json", "pools.json"])
+
+    def test_two_replies_in_text_then_decks_with_problems_count_three_attempts(self):
+        text_only = {"content": [{"type": "text", "text": "Stompy looks best."}], "stop_reason": "end_turn",
+                     "usage": {"input_tokens": 10, "output_tokens": 5}}
+        self.replies = [text_only, text_only, self.result(opp_forests=38)]
+        steps, error = self.build_decks()
+        problems = [f"Opponent deck '{name}': only 39 cards (needs at least 40)" for name in ("Burn", "Bolts")]
+        self.assertEqual(error.problems, problems)
+        self.assertEqual(str(error), "Claude's decks still had problems after three attempts:\n  "
+                         + "\n  ".join(problems))
+        requests = [json.loads(body) for url, body, *_ in self.calls if url == sealed_sim.ANTHROPIC_URL]
+        self.assertEqual(len(requests), 3)
+        ask_again = [{"role": "assistant", "content": text_only["content"]},
+                     {"role": "user", "content": "Your reply had no decks. Call submit_decks with all decks."}]
+        self.assertEqual(requests[2]["messages"][1:], ask_again * 2)
+
     def test_a_build_that_fails_three_times(self):
         self.replies = [self.result(opp_forests=38) for _ in range(3)]
         problems = [f"Opponent deck '{name}': only 39 cards (needs at least 40)" for name in ("Burn", "Bolts")]
         with self.assertRaises(SystemExit) as cm:
             self.build()
         self.assertEqual(cm.exception.code,
-                         "Claude's decks still had problems after two fixes:\n  " + "\n  ".join(problems))
+                         "Claude's decks still had problems after three attempts:\n  " + "\n  ".join(problems))
         self.check_requests(*[(self.result("Horta", opp_forests=38), problems)] * 2)
         fixing = "  Fixing deck problems:\n    " + "\n    ".join(problems) + "\n"
         self.assertEqual(self.out.getvalue(), self.START + "  tokens used: 200 in, 2 out\n" + fixing
@@ -930,7 +977,7 @@ class BuildCommandTest(TempDirTest):
         steps, error = self.build_decks()
         self.assertEqual(error.problems, [f"Opponent deck '{name}': only 39 cards (needs at least 40)"
                                           for name in ("Burn", "Bolts")])
-        self.assertEqual(str(error), "Claude's decks still had problems after two fixes:\n  "
+        self.assertEqual(str(error), "Claude's decks still had problems after three attempts:\n  "
                          + "\n  ".join(error.problems))
         self.assertEqual([name for name, *_ in steps], ["pools", "cards"] + ["building"] * 3)
         self.assertEqual(sealed_sim.SimError("Other").problems, [])

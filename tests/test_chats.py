@@ -371,25 +371,39 @@ class AskTest(ChatsTest):
             self.assertEqual(self.ask(QUESTION), (None, "Claude's reply was empty."))
             self.assertEqual(chats.read_chat(self.path), [QUESTION])
 
-    def test_a_reply_cut_off_at_the_length_limit_keeps_its_text_and_says_so(self):
-        self.answer = lambda: {"stop_reason": "max_tokens",
-                               "content": [{"type": "text", "text": "Take out the two Bears, because"}]}
-        cut = {"role": "assistant",
-               "text": "Take out the two Bears, because\n\n(This reply was cut off at the length limit.)"}
-        self.assertEqual(self.ask(QUESTION), (cut["text"], ""))
-        self.assertEqual(chats.read_chat(self.path), [QUESTION, cut])
+    def test_a_cut_off_reply_keeps_its_text_and_says_why(self):
+        for stop, note in (("max_tokens", "(This reply was cut off at the length limit.)"),
+                           ("model_context_window_exceeded",
+                            "(This reply was cut off because this chat is too long for Claude.)")):
+            with self.subTest(stop):
+                self.file.unlink(missing_ok=True)
+                self.requests.clear()
+                self.answer = lambda: {"stop_reason": stop,
+                                       "content": [{"type": "text", "text": "Take out the two Bears, because"}]}
+                cut = {"role": "assistant", "text": "Take out the two Bears, because\n\n" + note}
+                self.assertEqual(self.ask(QUESTION), (cut["text"], ""))
+                self.assertEqual((len(self.requests), self.sent()), (1, [{"role": "user", "content": QUESTION["text"]}]))
+                self.assertEqual(chats.read_chat(self.path), [QUESTION, cut])
+                self.answer = lambda: {"content": [{"type": "text", "text": REPLY["text"]}]}
+                self.ask(QUESTION, cut, NEXT)  # the note goes to Claude with the rest of the reply
+                self.assertEqual(self.sent()[1], {"role": "assistant", "content": cut["text"]})
 
     def test_a_reply_cut_off_before_any_text_or_refused_says_which(self):
         thinking = {"type": "thinking", "thinking": "Hm.", "signature": "sig"}
+        limit = "Claude's reply was cut off at the length limit before it had any text."
+        too_long = "Claude's reply was cut off before it had any text, because this chat is too long for Claude."
         for stop, content, message in (
-                ("max_tokens", [thinking], "Claude's reply was cut off at the length limit before it had any text."),
-                ("max_tokens", [thinking, {"type": "text", "text": " \n"}],
-                 "Claude's reply was cut off at the length limit before it had any text."),
+                ("max_tokens", [thinking], limit),
+                ("max_tokens", [thinking, {"type": "text", "text": " \n"}], limit),
+                ("model_context_window_exceeded", [], too_long),
+                ("model_context_window_exceeded", [thinking, {"type": "text", "text": " \n"}], too_long),
                 ("refusal", [], "Claude refused to answer this question."),
                 ("refusal", [{"type": "text", "text": "Sideboard in"}], "Claude refused to answer this question.")):
             with self.subTest(stop=stop, content=content):
+                self.requests.clear()
                 self.answer = lambda: {"stop_reason": stop, "content": content}
                 self.assertEqual(self.ask(QUESTION), (None, message))
+                self.assertEqual(len(self.requests), 1)
                 self.assertEqual(chats.read_chat(self.path), [QUESTION])
 
     def test_nothing_is_saved_or_sent_if_a_file_cannot_be_read(self):

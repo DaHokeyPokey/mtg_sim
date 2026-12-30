@@ -448,30 +448,42 @@ def chat_system_prompt(my_pool, opp_pool, plan):
 
 
 def chat_turn(history, system_text, model, api_key):
-    """Send one chat turn with the same retries as deck building. Returns (reply text, usage). A reply cut off at the
-    length limit ends with a note that says so. SimError if it was refused, or cut off before any text."""
+    """Send one chat turn with the same retries as deck building. Returns (reply text, usage). A cut-off reply ends
+    with a note that says why. SimError if it was refused, or cut off before any text."""
     system = [{"type": "text", "text": system_text, "cache_control": {"type": "ephemeral"}}]
     resp = call_claude(history, model, api_key, max_tokens=16000, system=system, tools=None, tool_choice=None)
     text = "".join(b["text"] for b in resp.get("content", []) if b.get("type") == "text")
-    if resp.get("stop_reason") == "refusal":  # any text before the refusal isn't an answer
+    stop = resp.get("stop_reason")
+    if stop == "refusal":  # any text before the refusal isn't an answer
         raise SimError("Claude refused to answer this question.")
-    if resp.get("stop_reason") == "max_tokens":
-        if not text.strip():  # the limit went on thinking
-            raise SimError("Claude's reply was cut off at the length limit before it had any text.")
+    if stop == "max_tokens" and not text.strip():  # the limit went on thinking
+        raise SimError("Claude's reply was cut off at the length limit before it had any text.")
+    if stop == "max_tokens":
         text += "\n\n(This reply was cut off at the length limit.)"
+    if stop == "model_context_window_exceeded" and not text.strip():
+        raise SimError("Claude's reply was cut off before it had any text, because this chat is too long for Claude.")
+    if stop == "model_context_window_exceeded":
+        text += "\n\n(This reply was cut off because this chat is too long for Claude.)"
     return text, resp.get("usage", {})
 
 
 def find_tool_use(response):
-    """The reply's submit_decks call, None if Claude answered in text only. SimError if it was refused or cut off."""
-    for block in response.get("content", []):
+    """The reply's submit_decks call, or None if Claude finished normally in text only, so it can be asked again.
+    SimError for a refused or cut-off reply, even with decks (they may be incomplete), and for any other without."""
+    stop, content = response.get("stop_reason"), response.get("content", [])
+    if stop == "refusal":
+        raise SimError("Claude refused to build these decks.")
+    if stop == "max_tokens":  # asking again would likely be cut off too, and billed again
+        raise SimError("Claude's reply was cut off at the length limit before it gave the decks. Try the build again.")
+    if stop == "model_context_window_exceeded":
+        raise SimError("Claude's reply was cut off before it gave the decks, "
+                       "because the request is too long for Claude.")
+    for block in content:
         if block.get("type") == "tool_use" and block.get("name") == "submit_decks":
             return block
-    if response.get("stop_reason") == "refusal":
-        raise SimError("Claude refused to build these decks.")
-    if response.get("stop_reason") == "max_tokens":  # asking again would likely be cut off too, and billed again
-        raise SimError("Claude's reply was cut off at the length limit before it gave the decks. Try the build again.")
-    return None
+    if stop == "end_turn" and any(b.get("type") == "text" and b["text"].strip() for b in content):
+        return None
+    raise SimError("Claude's reply ended without the decks. Try the build again.")
 
 
 # --------------------------------------------------------------------------- validation
@@ -594,8 +606,9 @@ def build_decks(mine, opp, out_dir, model=DEFAULT_MODEL, notes="", progress=no_p
 
     progress(step, counts) is called at each step: "pools" once both are read (counts is then how many cards each
     file lists, else None), "cards" once the card text is there, "building" before each request to Claude, and
-    "checked" once every deck fits its pool. Decks that still don't after two fixes raise a SimError with problems.
-    A reply in text only is asked for the decks again, within the same three requests; a refused or cut-off one stops.
+    "checked" once every deck fits its pool. Decks that still don't after three requests raise a SimError with problems.
+    A reply that finished normally in text only is asked for the decks again, within the same three requests; any
+    other reply without decks, and a refused or cut-off one, stops (see find_tool_use).
     A card without text is a warning, or with stop_on_unknown (the app) a SimError before Claude is asked.
     """
     out_dir = Path(out_dir)
@@ -625,7 +638,8 @@ def build_decks(mine, opp, out_dir, model=DEFAULT_MODEL, notes="", progress=no_p
         if not problems:
             break
         if round_no == 2:
-            raise SimError("Claude's decks still had problems after two fixes:\n  " + "\n  ".join(problems), problems)
+            raise SimError("Claude's decks still had problems after three attempts:\n  " + "\n  ".join(problems),
+                           problems)
         print("  Fixing deck problems:\n    " + "\n    ".join(problems))
         messages += [
             {"role": "assistant", "content": resp["content"]},
