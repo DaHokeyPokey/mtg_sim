@@ -193,6 +193,10 @@ def fetch_card_data(entries, cache_path):
     """Look up every non-basic card on Scryfall (75 per request) and cache it. A damaged cache counts as none."""
     cache = {"by_id": {}, "by_name": {}}
     if cache_path.exists():
+        unusable = (f"{cache_path} is damaged, and it's a link or not a plain file, so it isn't replaced.\n"
+                    "Remove or replace it, then build again.")
+        if not stat.S_ISREG(cache_path.stat().st_mode):  # a folder, FIFO or the like, or a link to one: never opened
+            raise SimError(unusable)
         try:
             saved = json.loads(cache_path.read_text(encoding="utf-8"))
         except ValueError:  # broken JSON, or not UTF-8
@@ -201,8 +205,7 @@ def fetch_card_data(entries, cache_path):
         if isinstance(saved, dict) and all(isinstance(saved.get(part), dict) for part in cache):
             cache = saved
         elif not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:  # saving it would overwrite what it links to
-            raise SimError(f"{cache_path} is damaged, and it's a link or not a plain file, so it isn't replaced.\n"
-                           "Remove or replace it, then build again.")
+            raise SimError(unusable)
         else:  # like the desktop app, which passes a cache on only when it's whole
             print(f"  {cache_path.name} was damaged; looking the cards up again.")
 
@@ -499,19 +502,34 @@ def find_tool_use(response):
 
 # --------------------------------------------------------------------------- validation
 
+def is_weight(value):
+    """A likelihood write_decks and the reports can use: an int or float that a float holds, not NaN or infinite."""
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:  # a whole number too large for a float
+        return False
+
+
+def text_problem(value):
+    """Why write_decks can't save value as text in its UTF-8 files, or ""."""
+    if not isinstance(value, str):
+        return "is not text"
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:  # a lone surrogate, which JSON can write as an escape
+        return "has a character that can't be saved (an escape such as \\ud800)"
+    return ""
+
+
 def validate_deck(deck, pool):
     lookup = {n.lower(): n for n in pool}
     errors, total, used = [], 0, {}
     likelihood = deck.get("likelihood")
-    try:  # None: write_decks reads it as 0, and scales the rest
-        weight = likelihood is None or type(likelihood) in (int, float) and math.isfinite(likelihood)
-    except OverflowError:  # a whole number too large for a float
-        weight = False
-    if not weight:
+    if not (likelihood is None or is_weight(likelihood)):  # None: write_decks reads it as 0, and scales the rest
         errors.append(f"likelihood {json.dumps(likelihood)} is not a number (0 to 1)")
     for field in ("colors", "plan", "sideboard_notes"):  # write_decks puts them in decks.md and plan.json
-        if field in deck and not isinstance(deck[field], str):
-            errors.append(f"{field} is not text")
+        if field in deck and (why := text_problem(deck[field])):
+            errors.append(f"{field} {why}")
     main = deck.get("main", [])
     if not isinstance(main, list):
         errors.append("main is not a list of cards")
@@ -546,7 +564,8 @@ def validate_deck(deck, pool):
 
 def validate_all(result, my_pool, opp_pool):
     """Every problem that keeps the decks from being written, so a reply that has any writes nothing."""
-    problems = [] if isinstance(result.get("analysis", ""), str) else ["Analysis: not text"]
+    why = text_problem(result.get("analysis", ""))
+    problems = [f"Analysis {why}"] if why else []
     for side, pool, key in (("My", my_pool, "my_decks"), ("Opponent", opp_pool, "opponent_decks")):
         decks = result.get(key) or []
         if not isinstance(decks, list):
@@ -558,11 +577,13 @@ def validate_all(result, my_pool, opp_pool):
             if not isinstance(deck, dict):
                 problems.append(f"{side} deck {n}: not a deck")
                 continue
-            name = deck.get("name")
-            named = isinstance(name, str) and name.strip()  # write_decks names the files after it
-            if not named:
+            name, label = deck.get("name"), n  # write_decks names the files after it
+            if not (isinstance(name, str) and name.strip()):
                 problems.append(f"{side} deck {n}: has no name")
-            label = f"'{name}'" if named else n
+            elif why := text_problem(name):
+                problems.append(f"{side} deck {n}: name {why}")
+            else:
+                label = f"'{name}'"
             for err in validate_deck(deck, pool):
                 problems.append(f"{side} deck {label}: {err}")
     return problems
@@ -1143,10 +1164,10 @@ def load_plan(out_dir, opponents=True):
 
 def playable(decks, weighted=False):
     """One side of plan.json as run_sim and the reports read it: a label and a file per deck, and a likelihood
-    (a number, 0 if left out) for weighted."""
+    (a finite number, 0 if left out) for weighted."""
     return isinstance(decks, list) and bool(decks) and all(
         isinstance(d, dict) and isinstance(d.get("label"), str) and isinstance(d.get("file"), str)
-        and (not weighted or type(d.get("likelihood", 0)) in (int, float)) for d in decks)
+        and (not weighted or is_weight(d.get("likelihood", 0))) for d in decks)
 
 
 def run_sim_cli(plan, pairs, args, command, **options):

@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1014,6 +1015,36 @@ class BuildCommandTest(TempDirTest):
                 self.assertEqual(sorted(json.loads(target.read_text(encoding="utf-8"))["by_id"]), ["id-1", "id-2"])
                 self.calls.clear()
 
+    def test_a_card_cache_that_is_a_folder_or_another_special_file_stops_without_being_opened(self):
+        cache = self.run_dir / "card_cache.json"
+        real_stat, real_read = Path.stat, Path.read_text
+
+        def fifo_stat(path, *args, **kwargs):  # a FIFO's read can wait for a writer forever
+            if path == cache:
+                return os.stat_result((stat.S_IFIFO | 0o644, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+            return real_stat(path, *args, **kwargs)
+
+        def no_cache_read(path, *args, **kwargs):
+            if path == cache:
+                raise AssertionError("the card cache was opened")
+            return real_read(path, *args, **kwargs)
+        for kind in ("folder", "FIFO"):
+            with self.subTest(kind):
+                shutil.rmtree(self.run_dir, ignore_errors=True)
+                if kind == "folder":
+                    cache.mkdir(parents=True)
+                    special = contextlib.nullcontext()
+                else:
+                    self.run_dir.mkdir()
+                    cache.write_text('{"by_id": {}, "by_name": {}}', encoding="utf-8")
+                    special = mock.patch.object(Path, "stat", fifo_stat)
+                with special, mock.patch.object(Path, "read_text", no_cache_read), \
+                        self.assertRaises(SystemExit) as cm:
+                    self.build()
+                self.assertEqual(cm.exception.code, f"{cache} is damaged, and it's a link or not a plain file, "
+                                                    "so it isn't replaced.\nRemove or replace it, then build again.")
+                self.assertEqual(self.calls, [])  # no lookup on Scryfall, no request to Claude
+
     def old_decks(self, name):
         path = self.run_dir / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1466,11 +1497,17 @@ class ImportCommandTest(TempDirTest):
             (self.dir / name).write_bytes(data)
         big = 10 ** 400  # a whole number too large for a float
 
+        unsaved = "has a character that can't be saved (an escape such as \\ud800)"
+
         def opp(**fields):
             return lambda r: r["opponent_decks"][0].update(fields)
         for damage, problems in (
                 (opp(plan=None), ["Opponent deck 'Burn': plan is not text"]),
-                (lambda r: r.update(analysis=["Green"]), ["Analysis: not text"]),
+                (lambda r: r.update(analysis=["Green"]), ["Analysis is not text"]),
+                # A lone JSON escape decodes to text that UTF-8 files can't hold.
+                (lambda r: r.update(analysis="Green \ud800"), [f"Analysis {unsaved}"]),
+                (lambda r: r["my_decks"][0].update(name="Stompy \ud800"), [f"My deck 1: name {unsaved}"]),
+                (opp(plan="Burn \udfff"), [f"Opponent deck 'Burn': plan {unsaved}"]),
                 (lambda r: r["my_decks"][0].update(colors=5), ["My deck 'Stompy': colors is not text"]),
                 (opp(sideboard_notes=["Bolt"]), ["Opponent deck 'Burn': sideboard_notes is not text"]),
                 (opp(likelihood=big), [f"Opponent deck 'Burn': likelihood {big} is not a number (0 to 1)"]),
@@ -2445,7 +2482,9 @@ class CmdSimTest(TempDirTest):
         me, opp = {"label": "Me1", "file": "me1.dck"}, {"label": "Opp1", "file": "opp1.dck", "likelihood": 1}
         plans = {"sim": [{"mine": [], "theirs": []}, {}, [], {"mine": [me]}, {"mine": [me], "theirs": []},
                          {"mine": [None], "theirs": [opp]}, {"mine": [{"label": "Me1"}], "theirs": [opp]},
-                         {"mine": [me], "theirs": [dict(opp, likelihood="60%")]}],
+                         {"mine": [me], "theirs": [dict(opp, likelihood="60%")]},
+                         {"mine": [me], "theirs": [dict(opp, likelihood=10 ** 400)]},  # too large for a float
+                         {"mine": [me], "theirs": [dict(opp, likelihood=float("nan"))]}],
                  "goldfish": [{"mine": [], "theirs": [opp]}, {}, {"theirs": [opp]}, {"mine": [None]},
                               {"mine": [{"file": "me1.dck"}]}, {"mine": me}]}
         for command, damaged in plans.items():
@@ -2461,12 +2500,14 @@ class CmdSimTest(TempDirTest):
                     self.assertEqual(sorted(p.name for p in self.dir.iterdir()), sorted([*old, "plan.json"]))
 
     def test_goldfish_needs_only_my_decks(self):
-        self.write("plan.json", json.dumps({"mine": self.plan["mine"]}))
-        with mock.patch.object(sealed_sim, "run_sim", return_value={}) as run_sim, \
-                mock.patch.object(sealed_sim, "goldfish_report") as goldfish_report:
-            sealed_sim.cmd_goldfish(self.args)
-        self.assertEqual(run_sim.call_args.args[1], [(0, 0), (1, 0)])
-        goldfish_report.assert_called_once()
+        for theirs in ({}, {"theirs": [{"label": "Opp1", "file": "opp1.dck", "likelihood": float("nan")}]}):
+            with self.subTest(theirs=theirs):
+                self.write("plan.json", json.dumps({"mine": self.plan["mine"], **theirs}))
+                with mock.patch.object(sealed_sim, "run_sim", return_value={}) as run_sim, \
+                        mock.patch.object(sealed_sim, "goldfish_report") as goldfish_report:
+                    sealed_sim.cmd_goldfish(self.args)
+                self.assertEqual(run_sim.call_args.args[1], [(0, 0), (1, 0)])
+                goldfish_report.assert_called_once()
 
 
 GOLDFISH_COLUMNS = ["my_deck", "side", "games", "wins", "not_won", "median_turns", "q1_turns", "q3_turns",
