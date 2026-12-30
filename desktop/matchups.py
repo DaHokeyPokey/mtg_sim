@@ -6,11 +6,13 @@ Anything in a folder may be missing, damaged or edited by hand.
 """
 import contextlib
 import csv
+import errno
 import json
 import ntpath
 import os
 import re
 import shutil
+import stat
 import tempfile
 import uuid
 from datetime import datetime
@@ -24,6 +26,7 @@ SETUP = {"my_pool": "", "opponent_pool": "", "notes": ""}  # matchup.json's keys
 # A build's files besides plan.json and the decks. A later build replaces them.
 FILES = ("card_cache.json", "pools.json", "claude_reply.json", "decks.md")
 RESULTS = {"sim": ("results.csv", "results.txt"), "goldfish": ("goldfish.csv", "goldfish.txt")}  # a test's files
+SIDES = ("on_play", "on_draw")
 LOG_RE = re.compile(r"m(\d+)_o(\d+)_b\d+\.log")  # a batch log of sim, not of a test game or of goldfish
 
 
@@ -33,6 +36,7 @@ class Matchup(NamedTuple):
     win_rate: float | None  # of the pair tested last; None for a tested matchup if nothing tells which pair that is
     pair: str
     changed: str
+    only_goldfish: bool = False  # tested, but only against the goldfish: no full sim result
 
 
 def explain(error):
@@ -70,9 +74,13 @@ def read_matchup(path, changed):
         result = latest_result(path)
     except Exception:  # whatever is wrong with its files, the matchup stays in the list
         result = None
-    if result is None:
-        return Matchup(path, "Decks built", None, "", changed)
-    return Matchup(path, "Tested", *result, changed)
+    if result is not None:
+        return Matchup(path, "Tested", *result, changed)
+    try:
+        goldfish = goldfish_tested(path)
+    except Exception:  # the same for goldfish.csv
+        goldfish = False
+    return Matchup(path, "Tested" if goldfish else "Decks built", None, "", changed, goldfish)
 
 
 def latest_result(path):
@@ -105,15 +113,42 @@ def pair_rows(path, plan):
         for i, me in enumerate(plan["mine"]) for j, opp in enumerate(plan["theirs"])})
 
 
+def goldfish_tested(path):
+    """Whether goldfish.csv has games of one of my decks as it is now, as the Test tab reads it. A damaged file raises
+    any error."""
+    return any(side["games"] for sides in goldfish_results(path, read_plan(path)).values() for side in sides.values())
+
+
+def goldfish_results(path, plan):
+    """{my deck: {side: its games}} from goldfish.csv, for each of my decks as it is now that has a row for each side.
+    See read_rows. A damaged file raises any error."""
+    rows = read_rows(path, "goldfish.csv", ("my_deck", "side"), {
+        (i, side): ((me["label"], side), [me["file"]]) for i, me in enumerate(plan["mine"]) for side in SIDES})
+    return {i: {side: goldfish_side(rows[i, side]) for side in SIDES}
+            for i in range(len(plan["mine"])) if all((i, side) in rows for side in SIDES)}
+
+
+def goldfish_side(row):
+    """A deck's games on one side, from its row in goldfish.csv."""
+    rounds = {int(turn): int(wins) for turn, wins in (item.split(":") for item in row["turn_counts"].split())}
+    games, wins = int(row["games"]), int(row["wins"])
+    if not 0 <= sum(rounds.values()) <= wins <= games <= 10 ** 9 or min(rounds.values(), default=1) < 1 or \
+            not all(0 < turn < 1000 for turn in rounds):
+        raise ValueError("not a goldfish result")
+    return {"games": games, "wins": wins, "rounds": rounds, "median": row["median_turns"],
+            "middle": (row["q1_turns"], row["q3_turns"])}
+
+
 def read_rows(path, name, columns, places):
     """{place: row} of a results file, for every place whose decks are still as they were when it was written.
 
     places is {place: (what its row has in these columns, its deck files)}, in the order the engine writes them, which
     tells decks with the same name apart. Rows that don't fit them are left out. A damaged file raises any error."""
     file, rows, named = path / name, {}, {}
-    if not file.exists():
+    try:
+        saved = regular_file(file).st_mtime
+    except FileNotFoundError:  # only that: a results file that may be fine must not look like none to a save
         return {}
-    saved = file.stat().st_mtime
     if saved < (path / "plan.json").stat().st_mtime:
         return {}
     with open(file, newline="", encoding="utf-8") as fh:
@@ -126,6 +161,16 @@ def read_rows(path, name, columns, places):
             if all(unchanged_since(saved, path, deck) for deck in places[place][1])}
 
 
+def regular_file(file):
+    """The file's stat result without following a link. OSError if it isn't there, or if it is a link or not a regular
+    file, which is read as damaged: opening a pipe could keep the window from opening, and a link could be to another
+    matchup's results."""
+    info = file.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(errno.EINVAL, "It's a link or not a file", str(file))
+    return info
+
+
 def unchanged_since(when, path, file):
     """Whether a deck file is there and wasn't edited after that time."""
     try:
@@ -136,11 +181,13 @@ def unchanged_since(when, path, file):
 
 def last_changed(path):
     times = [0]
-    for name in ("matchup.json", "plan.json", "results.csv", "claude_reply.json"):
+    for name in ("matchup.json", "plan.json", "results.csv", "goldfish.csv", "claude_reply.json"):
+        file = path / name
         try:
-            times.append((path / name).stat().st_mtime)
+            # The results files count only when the list can read them.
+            times.append((regular_file(file) if file.suffix == ".csv" else file.stat()).st_mtime)
         except OSError:
-            pass  # not there yet
+            pass  # not there yet, or not read
     return max(times)
 
 

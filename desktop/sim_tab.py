@@ -598,8 +598,10 @@ class SimTab(QWidget):
     def pairs(self, results, running):
         """My decks against theirs. running is the sims.Test of the pair that runs now, if one does."""
         theirs, rows = self.plan["theirs"], []
-        needs = {1: "Needs its pair", 2: "Needs both", 3: "Needs all three"}.get(
-            len(theirs), f"Needs all {len(theirs)}")
+        chances = sum(deck["likelihood"] > 0 for deck in theirs)  # a deck with a 0% chance can't change the number
+        needs = {1: "Needs its pair", 2: "Needs both", 3: "Needs all three"}.get(chances, f"Needs all {chances}")
+        if chances < len(theirs):
+            needs = ("Needs the pair" if chances == 1 else needs) + " with a chance"
         for i, me in enumerate(self.plan["mine"]):
             rows.append([me["label"]])
             for j in range(len(theirs)):
