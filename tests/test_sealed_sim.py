@@ -1242,7 +1242,9 @@ class CardLookupTest(TempDirTest):
                 pool = json.loads((run / "pools.json").read_text(encoding="utf-8"))["mine"]
                 self.assertEqual(sealed_sim.validate_deck({"main": main}, pool), [])
                 sealed_sim.write_decks({"my_decks": [{"name": "Tempo", "main": main}], "opponent_decks": []}, run)
-                self.assertIn("\n1 Delver of Secrets\n", (run / "decks" / "me1_tempo.dck").read_text(encoding="utf-8"))
+                # The listing, so the name's case matters on Windows too
+                self.assertEqual([file.name for file in (run / "decks").iterdir()], ["me1_Tempo.dck"])
+                self.assertIn("\n1 Delver of Secrets\n", (run / "decks" / "me1_Tempo.dck").read_text(encoding="utf-8"))
 
     def warnings(self):
         return [line for line in self.out.getvalue().splitlines() if "WARNING" in line]
