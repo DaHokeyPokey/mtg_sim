@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -151,10 +152,12 @@ class SimErrorTest(TempDirTest):
                         f"No {self.dir / 'plan.json'}; run build (or import) first."),
             "cmd_import": (lambda: sealed_sim.cmd_import(
                 argparse.Namespace(out=str(self.dir), reply=str(reply))),
-                           "No JSON object found in the reply file."),
+                           f"No JSON object found in {reply}.\n"
+                           "Ask Claude for the whole JSON again, save it there, and import again."),
             "cmd_import_bad_decks": (lambda: sealed_sim.cmd_import(
                 argparse.Namespace(out=str(self.dir), reply=str(no_decks))),
-                                     "Ask Claude to fix the problems above, then import again."),
+                                     f"The decks in {no_decks} have the problems above.\n"
+                                     "Ask Claude to fix them, then import again."),
             "cmd_import_no_pools": (lambda: sealed_sim.cmd_import(
                 argparse.Namespace(out=str(self.dir / "empty"), reply=str(reply))),
                                     f"No pools.json in {self.dir / 'empty'}; run build --manual first."),
@@ -854,6 +857,33 @@ class BuildCommandTest(TempDirTest):
         self.assertEqual(json.loads(files["claude_reply.json"]), self.result())
         self.assertIn("\n2 Horta\n", files["decks/me1_Stompy.dck"])
 
+    def test_each_reply_is_checked_once(self):
+        self.replies = [self.result(hortas=3), self.result()]
+        with mock.patch.object(sealed_sim, "validate_all", wraps=sealed_sim.validate_all) as check:
+            self.build()
+        self.assertEqual(check.call_count, 2)
+        self.assertIn("plan.json", self.files())
+
+    def test_a_deck_without_a_name_or_with_a_count_below_1_is_sent_back_to_be_fixed(self):
+        bad = self.result("Horta")
+        del bad["my_decks"][0]["name"]
+        bad["opponent_decks"][1]["main"].append({"count": -1, "name": "Mountain"})
+        self.replies = [bad, self.result()]
+        self.build()
+        self.check_requests((bad, ["My deck 1: has no name",
+                                   "Opponent deck 'Bolts': -1x \"Mountain\": every count must be at least 1"]))
+        self.assertEqual(json.loads(self.files()["claude_reply.json"]), self.result())
+
+    def test_fields_of_the_wrong_type_are_sent_back_to_be_fixed(self):
+        bad = self.result("Horta")
+        bad["opponent_decks"][0]["plan"] = None
+        bad["opponent_decks"][1]["likelihood"] = 10 ** 400
+        self.replies = [bad, self.result()]
+        self.build()
+        self.check_requests((bad, ["Opponent deck 'Burn': plan is not text",
+                                   f"Opponent deck 'Bolts': likelihood {10 ** 400} is not a number (0 to 1)"]))
+        self.assertEqual(json.loads(self.files()["claude_reply.json"]), self.result())
+
     def test_a_reply_in_plain_text_is_asked_again_for_the_decks(self):
         # The default model can't be made to use the tool, so it may answer in text and end normally.
         text_only = {"content": [{"type": "thinking", "thinking": "Hm.", "signature": "sig"},
@@ -937,6 +967,83 @@ class BuildCommandTest(TempDirTest):
                 self.build()
             self.assertIn(path.name, str(cm.exception.code))
         self.assertEqual(self.calls, [])
+
+    def test_a_damaged_card_cache_is_looked_up_again_and_saved_whole(self):
+        # Like the desktop app: the same lookups as a first build, a short note, and the build goes on.
+        self.run_dir.mkdir()
+        for damaged in (b'{"by_id": {', b'{"by_id": {}}', b"[]", "{\"by_name\": {\"\xc6ther\"".encode("cp1252")):
+            with self.subTest(damaged):
+                self.calls.clear()
+                self.out.truncate(0)
+                self.out.seek(0)
+                (self.run_dir / "card_cache.json").write_bytes(damaged)
+                self.replies = [self.result()]
+                self.build()
+                self.check_requests()
+                self.assertEqual(self.out.getvalue(), (
+                    "Fetching card text from Scryfall...\n"
+                    "  card_cache.json was damaged; looking the cards up again.\n"
+                    "  Scryfall: looking up 2 cards...\n"
+                    "Asking some-model to build the decks (this can take a minute or two)...\n"
+                    "  tokens used: 200 in, 2 out\n" + self.finish_text()))
+                cache = json.loads(self.files()["card_cache.json"])
+                self.assertEqual((sorted(cache), sorted(cache["by_id"])), (["by_id", "by_name"], ["id-1", "id-2"]))
+                self.assertIn("plan.json", self.files())
+
+    def test_a_damaged_card_cache_that_is_a_link_stops_before_any_lookup_and_its_target_stays(self):
+        self.run_dir.mkdir()
+        cache, target = self.run_dir / "card_cache.json", self.dir / "not a cache.txt"
+        for kind in ("symbolic link", "hard link"):
+            with self.subTest(kind):
+                target.write_bytes(b"someone's notes \x00\xff")
+                cache.unlink(missing_ok=True)
+                try:
+                    os.link(target, cache) if kind == "hard link" else cache.symlink_to(target)
+                except OSError:
+                    self.skipTest(f"This user can't make a {kind}")
+                with self.assertRaises(SystemExit) as cm:
+                    self.build()
+                self.assertEqual(cm.exception.code, f"{cache} is damaged, and it's a link or not a plain file, "
+                                                    "so it isn't replaced.\nRemove or replace it, then build again.")
+                self.assertEqual(target.read_bytes(), b"someone's notes \x00\xff")
+                self.assertEqual(self.calls, [])  # no lookup on Scryfall, no request to Claude
+                # A whole cache behind a link is read and saved through it, as before.
+                target.write_text('{"by_id": {}, "by_name": {}}', encoding="utf-8")
+                self.replies = [self.result()]
+                self.build()
+                self.check_requests()
+                self.assertEqual(sorted(json.loads(target.read_text(encoding="utf-8"))["by_id"]), ["id-1", "id-2"])
+                self.calls.clear()
+
+    def test_a_card_cache_that_is_a_folder_or_another_special_file_stops_without_being_opened(self):
+        cache = self.run_dir / "card_cache.json"
+        real_stat, real_read = Path.stat, Path.read_text
+
+        def fifo_stat(path, *args, **kwargs):  # a FIFO's read can wait for a writer forever
+            if path == cache:
+                return os.stat_result((stat.S_IFIFO | 0o644, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+            return real_stat(path, *args, **kwargs)
+
+        def no_cache_read(path, *args, **kwargs):
+            if path == cache:
+                raise AssertionError("the card cache was opened")
+            return real_read(path, *args, **kwargs)
+        for kind in ("folder", "FIFO"):
+            with self.subTest(kind):
+                shutil.rmtree(self.run_dir, ignore_errors=True)
+                if kind == "folder":
+                    cache.mkdir(parents=True)
+                    special = contextlib.nullcontext()
+                else:
+                    self.run_dir.mkdir()
+                    cache.write_text('{"by_id": {}, "by_name": {}}', encoding="utf-8")
+                    special = mock.patch.object(Path, "stat", fifo_stat)
+                with special, mock.patch.object(Path, "read_text", no_cache_read), \
+                        self.assertRaises(SystemExit) as cm:
+                    self.build()
+                self.assertEqual(cm.exception.code, f"{cache} is damaged, and it's a link or not a plain file, "
+                                                    "so it isn't replaced.\nRemove or replace it, then build again.")
+                self.assertEqual(self.calls, [])  # no lookup on Scryfall, no request to Claude
 
     def old_decks(self, name):
         path = self.run_dir / name
@@ -1262,6 +1369,166 @@ class ValidateDeckTest(unittest.TestCase):
             "My deck 'Mine': \"Black Lotus\" is not in this pool",
             "Opponent decks: none submitted",
         ])
+
+    def test_a_count_below_1_is_a_problem_that_names_the_card_basic_lands_too(self):
+        for count in (-1, 0):
+            for card in ("Horta", "Plains"):
+                with self.subTest(count=count, card=card):
+                    d = deck((41, "Forest"), (count, card))
+                    self.assertEqual(sealed_sim.validate_deck(d, POOL),
+                                     [f'{count}x "{card}": every count must be at least 1'])
+
+    def test_a_count_that_is_not_a_whole_number_is_a_problem(self):
+        for count, shown in ((1.5, "1.5"), ("2", '"2"'), ("two", '"two"'), (None, "null"), (True, "true")):
+            with self.subTest(count=count):
+                d = deck((40, "Forest"), (count, "Horta"))
+                self.assertEqual(sealed_sim.validate_deck(d, POOL),
+                                 [f'"Horta": the count {shown} is not a whole number'])
+
+    def test_a_likelihood_that_is_not_a_number_is_a_problem(self):
+        for likelihood in ("60%", "0.6", True, [0.6]):
+            with self.subTest(likelihood=likelihood):
+                d = dict(deck((40, "Forest")), likelihood=likelihood)
+                self.assertEqual(sealed_sim.validate_deck(d, POOL),
+                                 [f"likelihood {json.dumps(likelihood)} is not a number (0 to 1)"])
+        for likelihood in (0, 0.25, 1, None):  # write_decks scales them, and reads None as 0
+            with self.subTest(likelihood=likelihood):
+                self.assertEqual(sealed_sim.validate_deck(dict(deck((40, "Forest")), likelihood=likelihood), POOL), [])
+
+    def test_validate_all_names_a_deck_without_a_name_by_its_place(self):
+        result = {"my_decks": [deck((40, "Forest"), name="Fine"), {"main": [{"count": 30, "name": "Forest"}]}],
+                  "opponent_decks": [deck((40, "Forest"), name="  "), deck((40, "Forest"), name=7)]}
+        self.assertEqual(sealed_sim.validate_all(result, POOL, POOL), [
+            "My deck 2: has no name",
+            "My deck 2: only 30 cards (needs at least 40)",
+            "Opponent deck 1: has no name",
+            "Opponent deck 2: has no name",
+        ])
+
+
+class ImportCommandTest(TempDirTest):
+    """import end to end: a reply it can't use ends in a plain message, exit code 1, and writes nothing."""
+    AGAIN = "Ask Claude for the whole JSON again, save it there, and import again."
+
+    def setUp(self):
+        super().setUp()
+        self.write("pools.json", json.dumps({"mine": POOL, "theirs": POOL}))
+        self.reply = self.dir / "reply.json"
+
+    def result(self):
+        def one(name, likelihood):
+            return {"name": name, "colors": "G", "likelihood": likelihood, "plan": "Stomp.",
+                    "main": [{"count": 2, "name": "horta"}, {"count": 38, "name": "Forest"}]}
+        return {"analysis": "Green is deep.", "my_decks": [one("Stompy", 0)], "opponent_decks": [one("Burn", 1)]}
+
+    def run_import(self, text=None):
+        """What import printed, and its exit code: None when it finished, else the message main() exits with."""
+        if text is not None:
+            self.reply.write_text(text, encoding="utf-8")
+        argv = ["sealed_sim.py", "import", "--out", str(self.dir), "--reply", str(self.reply)]
+        out, code = io.StringIO(), None
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stdout", out):
+            try:
+                sealed_sim.main()
+            except SystemExit as err:
+                code = err.code
+        return out.getvalue(), code
+
+    def files(self):
+        return sorted(p.relative_to(self.dir).as_posix() for p in self.dir.rglob("*") if p.is_file())
+
+    def test_a_good_reply_is_imported_as_before(self):
+        out, code = self.run_import("Here you go:\n```json\n" + json.dumps(self.result()) + "\n```\n")
+        self.assertIsNone(code)
+        self.assertEqual(out, f"\nWrote 1 of your decks and 1 opponent decks to {self.dir / 'decks'}\n"
+                              f"Read {self.dir / 'decks.md'} to review them before simulating.\n")
+        self.assertEqual(self.files(), ["decks.md", "decks/me1_Stompy.dck", "decks/opp1_Burn.dck", "plan.json",
+                                        "pools.json", "reply.json"])
+        self.assertEqual((self.dir / "decks" / "me1_Stompy.dck").read_text(encoding="utf-8"),
+                         "[metadata]\nName=Me1-Stompy\n[Main]\n2 Horta\n38 Forest\n[Sideboard]\n")
+
+    def test_a_damaged_or_missing_reply_is_a_plain_message_that_says_to_ask_again_and_writes_nothing(self):
+        whole, reply = json.dumps(self.result()), str(self.reply)
+        for case, text, start, end in (
+                ("cut off", whole[:whole.index("}") + 1], f"The JSON in {reply} is broken or cut off (", self.AGAIN),
+                ("cut off early", whole[:40], f"No JSON object found in {reply}.\n", self.AGAIN),
+                ("extra comma", whole[:-1] + ",}", f"The JSON in {reply} is broken or cut off (", self.AGAIN),
+                ("missing", None, f"Can't open {reply}: ",
+                 ".\nCheck the --reply path, or ask Claude for the whole JSON again and save it there.")):
+            with self.subTest(case):
+                self.reply.unlink(missing_ok=True)
+                out, code = self.run_import(text)
+                self.assertIsInstance(code, str)  # main() exits with a message: exit code 1
+                self.assertTrue(code.startswith(start) and code.endswith(end), code)
+                self.assertEqual(out, "")
+                self.assertEqual(self.files(), ["pools.json"] + (["reply.json"] if text else []))
+
+    def test_a_deck_without_a_name_or_with_a_count_or_likelihood_in_words_writes_no_decks(self):
+        def no_name(r):
+            del r["my_decks"][0]["name"]
+
+        def count_in_words(r):
+            r["opponent_decks"][0]["main"].append({"count": "three", "name": "Forest"})
+
+        def likelihood_in_words(r):
+            r["opponent_decks"][0]["likelihood"] = "60%"
+
+        def count_below_1(r):
+            r["my_decks"][0]["main"].append({"count": -1, "name": "Horta"})
+        self.reply = self.dir / "Claude week 6.txt"  # the message names the file it was given
+        for damage, problem in (
+                (no_name, "My deck 1: has no name"),
+                (count_in_words, "Opponent deck 'Burn': \"Forest\": the count \"three\" is not a whole number"),
+                (likelihood_in_words, "Opponent deck 'Burn': likelihood \"60%\" is not a number (0 to 1)"),
+                (count_below_1, "My deck 'Stompy': -1x \"Horta\": every count must be at least 1")):
+            with self.subTest(damage.__name__):
+                result = self.result()
+                damage(result)
+                out, code = self.run_import(json.dumps(result))
+                self.assertEqual(code, f"The decks in {self.reply} have the problems above.\n"
+                                       "Ask Claude to fix them, then import again.")
+                self.assertEqual(out, f"Deck problems:\n  {problem}\n")
+                self.assertEqual(self.files(), ["Claude week 6.txt", "pools.json"])
+
+    def test_fields_of_the_wrong_type_are_deck_problems_and_the_files_there_stay_as_they_are(self):
+        old = {"plan.json": b"old plan", "decks.md": b"old summary", "decks/me1_Old.dck": b"old deck"}
+        (self.dir / "decks").mkdir()
+        for name, data in old.items():
+            (self.dir / name).write_bytes(data)
+        big = 10 ** 400  # a whole number too large for a float
+
+        unsaved = "has a character that can't be saved (an escape such as \\ud800)"
+
+        def opp(**fields):
+            return lambda r: r["opponent_decks"][0].update(fields)
+        for damage, problems in (
+                (opp(plan=None), ["Opponent deck 'Burn': plan is not text"]),
+                (lambda r: r.update(analysis=["Green"]), ["Analysis is not text"]),
+                # A lone JSON escape decodes to text that UTF-8 files can't hold.
+                (lambda r: r.update(analysis="Green \ud800"), [f"Analysis {unsaved}"]),
+                (lambda r: r["my_decks"][0].update(name="Stompy \ud800"), [f"My deck 1: name {unsaved}"]),
+                (opp(plan="Burn \udfff"), [f"Opponent deck 'Burn': plan {unsaved}"]),
+                (lambda r: r["my_decks"][0].update(colors=5), ["My deck 'Stompy': colors is not text"]),
+                (opp(sideboard_notes=["Bolt"]), ["Opponent deck 'Burn': sideboard_notes is not text"]),
+                (opp(likelihood=big), [f"Opponent deck 'Burn': likelihood {big} is not a number (0 to 1)"]),
+                (opp(likelihood=float("nan")), ["Opponent deck 'Burn': likelihood NaN is not a number (0 to 1)"]),
+                (opp(likelihood=float("inf")),
+                 ["Opponent deck 'Burn': likelihood Infinity is not a number (0 to 1)"]),
+                (lambda r: r.update(my_decks=[None]), ["My deck 1: not a deck"]),
+                (lambda r: r.update(opponent_decks={"name": "Burn"}), ["Opponent decks: not a list"]),
+                (lambda r: r["my_decks"][0]["main"].append(None),
+                 ["My deck 'Stompy': null in main is not a card with a count and a name"]),
+                (lambda r: r["my_decks"][0].update(main="40 Forest"),
+                 ["My deck 'Stompy': main is not a list of cards", "My deck 'Stompy': only 0 cards (needs at least 40)"])):
+            with self.subTest(problems[0]):
+                result = self.result()
+                damage(result)
+                out, code = self.run_import(json.dumps(result))
+                self.assertEqual(code, f"The decks in {self.reply} have the problems above.\n"
+                                       "Ask Claude to fix them, then import again.")
+                self.assertEqual(out, "Deck problems:\n  " + "\n  ".join(problems) + "\n")
+                self.assertEqual({p.relative_to(self.dir).as_posix(): p.read_bytes() for p in self.dir.rglob("*")
+                                  if p.is_file() and p.name not in ("pools.json", "reply.json")}, old)
 
 
 class SlugTest(unittest.TestCase):
@@ -2194,6 +2461,53 @@ class CmdSimTest(TempDirTest):
         self.assertEqual(cm.exception.code, 130)
         self.assertEqual(err.getvalue(), "Stopped. Finished batches are kept; run sim again to resume.\n")
         report.assert_not_called()
+
+    def test_a_damaged_plan_json_is_a_plain_message_for_sim_and_goldfish(self):
+        plan = self.write("plan.json", json.dumps(self.plan)[:30])
+        for command in ("sim", "goldfish"):
+            with self.subTest(command):
+                argv = ["sealed_sim.py", command, "--forge", str(self.dir / "forge.jar"), "--out", str(self.dir)]
+                with mock.patch.object(sys, "argv", argv), self.assertRaises(SystemExit) as cm:
+                    sealed_sim.main()
+                message = cm.exception.code  # a message: exit code 1
+                self.assertTrue(message.startswith(f"{plan} is damaged (") and
+                                message.endswith("); run build (or import) again."), message)
+                self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["plan.json"])
+
+    def test_a_plan_without_decks_to_play_is_a_plain_message_and_the_old_reports_stay(self):
+        old = {name: f"old {name}".encode() for name in ("results.txt", "results.csv", "goldfish.txt", "goldfish.csv",
+                                                         "forge.jar")}  # with a jar, no pairs would reach the reports
+        for name, data in old.items():
+            (self.dir / name).write_bytes(data)
+        me, opp = {"label": "Me1", "file": "me1.dck"}, {"label": "Opp1", "file": "opp1.dck", "likelihood": 1}
+        plans = {"sim": [{"mine": [], "theirs": []}, {}, [], {"mine": [me]}, {"mine": [me], "theirs": []},
+                         {"mine": [None], "theirs": [opp]}, {"mine": [{"label": "Me1"}], "theirs": [opp]},
+                         {"mine": [me], "theirs": [dict(opp, likelihood="60%")]},
+                         {"mine": [me], "theirs": [dict(opp, likelihood=10 ** 400)]},  # too large for a float
+                         {"mine": [me], "theirs": [dict(opp, likelihood=float("nan"))]}],
+                 "goldfish": [{"mine": [], "theirs": [opp]}, {}, {"theirs": [opp]}, {"mine": [None]},
+                              {"mine": [{"file": "me1.dck"}]}, {"mine": me}]}
+        for command, damaged in plans.items():
+            for plan in damaged:
+                with self.subTest(command=command, plan=plan):
+                    path = self.write("plan.json", json.dumps(plan))
+                    argv = ["sealed_sim.py", command, "--forge", str(self.dir / "forge.jar"), "--out", str(self.dir)]
+                    with mock.patch.object(sys, "argv", argv), self.assertRaises(SystemExit) as cm:
+                        sealed_sim.main()  # Forge can't start: setUpModule refuses it
+                    self.assertEqual(cm.exception.code, f"{path} is damaged (its decks are missing or incomplete); "
+                                                        "run build (or import) again.")
+                    self.assertEqual({name: (self.dir / name).read_bytes() for name in old}, old)
+                    self.assertEqual(sorted(p.name for p in self.dir.iterdir()), sorted([*old, "plan.json"]))
+
+    def test_goldfish_needs_only_my_decks(self):
+        for theirs in ({}, {"theirs": [{"label": "Opp1", "file": "opp1.dck", "likelihood": float("nan")}]}):
+            with self.subTest(theirs=theirs):
+                self.write("plan.json", json.dumps({"mine": self.plan["mine"], **theirs}))
+                with mock.patch.object(sealed_sim, "run_sim", return_value={}) as run_sim, \
+                        mock.patch.object(sealed_sim, "goldfish_report") as goldfish_report:
+                    sealed_sim.cmd_goldfish(self.args)
+                self.assertEqual(run_sim.call_args.args[1], [(0, 0), (1, 0)])
+                goldfish_report.assert_called_once()
 
 
 GOLDFISH_COLUMNS = ["my_deck", "side", "games", "wins", "not_won", "median_turns", "q1_turns", "q3_turns",

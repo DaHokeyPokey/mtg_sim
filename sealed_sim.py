@@ -25,6 +25,7 @@ import math
 import os
 import re
 import signal
+import stat
 import statistics
 import subprocess
 import sys
@@ -189,10 +190,24 @@ def plain_name(name):
 
 
 def fetch_card_data(entries, cache_path):
-    """Look up every non-basic card on Scryfall (75 per request) and cache it."""
+    """Look up every non-basic card on Scryfall (75 per request) and cache it. A damaged cache counts as none."""
     cache = {"by_id": {}, "by_name": {}}
     if cache_path.exists():
-        cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        unusable = (f"{cache_path} is damaged, and it's a link or not a plain file, so it isn't replaced.\n"
+                    "Remove or replace it, then build again.")
+        if not stat.S_ISREG(cache_path.stat().st_mode):  # a folder, FIFO or the like, or a link to one: never opened
+            raise SimError(unusable)
+        try:
+            saved = json.loads(cache_path.read_text(encoding="utf-8"))
+        except ValueError:  # broken JSON, or not UTF-8
+            saved = None
+        info = cache_path.lstat()
+        if isinstance(saved, dict) and all(isinstance(saved.get(part), dict) for part in cache):
+            cache = saved
+        elif not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:  # saving it would overwrite what it links to
+            raise SimError(unusable)
+        else:  # like the desktop app, which passes a cache on only when it's whole
+            print(f"  {cache_path.name} was damaged; looking the cards up again.")
 
     def known(e):
         return (e["id"] and e["id"] in cache["by_id"]) or e["name"].lower() in cache["by_name"]
@@ -418,7 +433,6 @@ def call_claude(messages, model, api_key, max_tokens=16000, system=SYSTEM_PROMPT
             wait = 10 * (attempt + 1)
             print(f"  Network error ({reason}), retrying in {wait}s...")
             time.sleep(wait)
-    raise SimError("Claude API kept failing; try again later.")
 
 
 CHAT_ROLE = """You are an expert Magic: The Gathering Limited player helping with a sealed league.
@@ -488,11 +502,49 @@ def find_tool_use(response):
 
 # --------------------------------------------------------------------------- validation
 
+def is_weight(value):
+    """A likelihood write_decks and the reports can use: an int or float that a float holds, not NaN or infinite."""
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:  # a whole number too large for a float
+        return False
+
+
+def text_problem(value):
+    """Why write_decks can't save value as text in its UTF-8 files, or ""."""
+    if not isinstance(value, str):
+        return "is not text"
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:  # a lone surrogate, which JSON can write as an escape
+        return "has a character that can't be saved (an escape such as \\ud800)"
+    return ""
+
+
 def validate_deck(deck, pool):
     lookup = {n.lower(): n for n in pool}
     errors, total, used = [], 0, {}
-    for item in deck.get("main", []):
-        name, count = str(item.get("name", "")).strip(), int(item.get("count", 0))
+    likelihood = deck.get("likelihood")
+    if not (likelihood is None or is_weight(likelihood)):  # None: write_decks reads it as 0, and scales the rest
+        errors.append(f"likelihood {json.dumps(likelihood)} is not a number (0 to 1)")
+    for field in ("colors", "plan", "sideboard_notes"):  # write_decks puts them in decks.md and plan.json
+        if field in deck and (why := text_problem(deck[field])):
+            errors.append(f"{field} {why}")
+    main = deck.get("main", [])
+    if not isinstance(main, list):
+        errors.append("main is not a list of cards")
+        main = []
+    for item in main:
+        if not isinstance(item, dict):
+            errors.append(f"{json.dumps(item)} in main is not a card with a count and a name")
+            continue
+        name, count = str(item.get("name", "")).strip(), item.get("count")
+        if type(count) is not int:  # not bool, float or text, like the schema's integer
+            errors.append(f'"{name}": the count {json.dumps(count)} is not a whole number')
+            count = 0
+        elif count < 1:
+            errors.append(f'{count}x "{name}": every count must be at least 1')
+            count = 0
         total += count
         if name.lower() in BASICS:
             continue
@@ -511,13 +563,29 @@ def validate_deck(deck, pool):
 
 
 def validate_all(result, my_pool, opp_pool):
-    problems = []
+    """Every problem that keeps the decks from being written, so a reply that has any writes nothing."""
+    why = text_problem(result.get("analysis", ""))
+    problems = [f"Analysis {why}"] if why else []
     for side, pool, key in (("My", my_pool, "my_decks"), ("Opponent", opp_pool, "opponent_decks")):
-        if not result.get(key):
+        decks = result.get(key) or []
+        if not isinstance(decks, list):
+            problems.append(f"{side} decks: not a list")
+            continue
+        if not decks:
             problems.append(f"{side} decks: none submitted")
-        for deck in result.get(key, []):
+        for n, deck in enumerate(decks, 1):
+            if not isinstance(deck, dict):
+                problems.append(f"{side} deck {n}: not a deck")
+                continue
+            name, label = deck.get("name"), n  # write_decks names the files after it
+            if not (isinstance(name, str) and name.strip()):
+                problems.append(f"{side} deck {n}: has no name")
+            elif why := text_problem(name):
+                problems.append(f"{side} deck {n}: name {why}")
+            else:
+                label = f"'{name}'"
             for err in validate_deck(deck, pool):
-                problems.append(f"{side} deck '{deck.get('name')}': {err}")
+                problems.append(f"{side} deck {label}: {err}")
     return problems
 
 
@@ -589,16 +657,12 @@ def prepare_pools(mine, opp, out_dir, progress=no_progress, stop_on_unknown=Fals
     return my_pool, opp_pool
 
 
-def finish_decks(result, my_pool, opp_pool, out_dir):
-    problems = validate_all(result, my_pool, opp_pool)
-    if problems:
-        print("Deck problems:\n  " + "\n  ".join(problems))
-        return False
+def finish_decks(result, out_dir):
+    """Write decks that passed validate_all."""
     plan = write_decks(result, out_dir)
     print(f"\nWrote {len(plan['mine'])} of your decks and {len(plan['theirs'])} opponent decks to "
           f"{out_dir / 'decks'}")
     print(f"Read {out_dir / 'decks.md'} to review them before simulating.")
-    return True
 
 
 def build_decks(mine, opp, out_dir, model=DEFAULT_MODEL, notes="", progress=no_progress, stop_on_unknown=False):
@@ -651,7 +715,7 @@ def build_decks(mine, opp, out_dir, model=DEFAULT_MODEL, notes="", progress=no_p
         ]
     progress("checked", None)
     print("\nAnalysis:\n" + result.get("analysis", ""))
-    finish_decks(result, my_pool, opp_pool, out_dir)
+    finish_decks(result, out_dir)
 
 
 def cmd_build(args):
@@ -675,13 +739,25 @@ def cmd_import(args):
     if not (out_dir / "pools.json").exists():
         raise SimError(f"No pools.json in {args.out}; run build --manual first.")
     pools = json.loads((out_dir / "pools.json").read_text(encoding="utf-8"))
-    raw = Path(args.reply).read_text(encoding="utf-8")
+    again = "Ask Claude for the whole JSON again, save it there, and import again."
+    try:
+        raw = Path(args.reply).read_text(encoding="utf-8")
+    except OSError as err:
+        raise SimError(f"Can't open {args.reply}: {err.strerror or type(err).__name__}.\n"
+                       "Check the --reply path, or ask Claude for the whole JSON again and save it there.")
     m = re.search(r"\{.*\}", raw, re.S)  # tolerate ```json fences and surrounding text
     if not m:
-        raise SimError("No JSON object found in the reply file.")
-    result = json.loads(m.group(0))
-    if not finish_decks(result, pools["mine"], pools["theirs"], out_dir):
-        raise SimError("Ask Claude to fix the problems above, then import again.")
+        raise SimError(f"No JSON object found in {args.reply}.\n{again}")
+    try:
+        result = json.loads(m.group(0))
+    except json.JSONDecodeError as err:
+        raise SimError(f"The JSON in {args.reply} is broken or cut off ({err}).\n{again}")
+    problems = validate_all(result, pools["mine"], pools["theirs"])
+    if problems:
+        print("Deck problems:\n  " + "\n  ".join(problems))
+        raise SimError(f"The decks in {args.reply} have the problems above.\n"
+                       "Ask Claude to fix them, then import again.")
+    finish_decks(result, out_dir)
 
 
 def wilson(wins, n, z=1.96):
@@ -1070,25 +1146,49 @@ def run_sim(plan, pairs, args, progress=None, cancel=None, log_prefix="", ready=
                         kill_tree(proc)
 
 
-def cmd_sim(args):
-    out_dir = Path(args.out)
+def load_plan(out_dir, opponents=True):
+    """plan.json from build or import, for sim and goldfish (opponents=False: it plays only my decks).
+    A missing or damaged one, or one without decks to play, is a SimError, before anything is written."""
     plan_path = out_dir / "plan.json"
     if not plan_path.exists():
         raise SimError(f"No {plan_path}; run build (or import) first.")
-    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    try:
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    except ValueError as err:  # broken JSON, or not UTF-8
+        raise SimError(f"{plan_path} is damaged ({err}); run build (or import) again.")
+    if not (isinstance(plan, dict) and playable(plan.get("mine"))
+            and (not opponents or playable(plan.get("theirs"), weighted=True))):
+        raise SimError(f"{plan_path} is damaged (its decks are missing or incomplete); run build (or import) again.")
+    return plan
 
+
+def playable(decks, weighted=False):
+    """One side of plan.json as run_sim and the reports read it: a label and a file per deck, and a likelihood
+    (a finite number, 0 if left out) for weighted."""
+    return isinstance(decks, list) and bool(decks) and all(
+        isinstance(d, dict) and isinstance(d.get("label"), str) and isinstance(d.get("file"), str)
+        and (not weighted or is_weight(d.get("likelihood", 0))) for d in decks)
+
+
+def run_sim_cli(plan, pairs, args, command, **options):
+    """run_sim for the command line: progress after each batch, and Ctrl+C exits 130."""
     def show(done_games, total_games, job, cached, eta):
         note = " (from earlier run)" if cached else ""
         print(f"  {done_games}/{total_games} games done{note}, about {eta / 60:.0f} min left")
 
-    pairs = [(i, j) for i in range(len(plan["mine"])) for j in range(len(plan["theirs"]))]
     try:
-        stats = run_sim(plan, pairs, args, show)
+        return run_sim(plan, pairs, args, show, **options)
     except KeyboardInterrupt:
         # run_sim has already stopped its workers and ended the Forge processes it started.
-        print("Stopped. Finished batches are kept; run sim again to resume.", file=sys.stderr)
+        print(f"Stopped. Finished batches are kept; run {command} again to resume.", file=sys.stderr)
         sys.exit(130)
-    report(plan, stats, out_dir)
+
+
+def cmd_sim(args):
+    out_dir = Path(args.out)
+    plan = load_plan(out_dir)
+    pairs = [(i, j) for i in range(len(plan["mine"])) for j in range(len(plan["theirs"]))]
+    report(plan, run_sim_cli(plan, pairs, args, "sim"), out_dir)
 
 
 def report(plan, stats, out_dir):
@@ -1148,14 +1248,19 @@ def report(plan, stats, out_dir):
                          + ("  (all games where the blend is n/a)" if used_all_games else ""))
         lines.append("")
     lines.append("Forge's AI pilots both decks, so use these to compare decks, not as exact odds.")
-    text = "\n".join(lines)
+    save_report("\n".join(lines), rows, out_dir, "results")
+
+
+def save_report(text, rows, out_dir, name):
+    """Print a report, save it as name.txt and its rows as name.csv, and say where."""
     print(text)
-    (out_dir / "results.txt").write_text(text, encoding="utf-8")
-    with open(out_dir / "results.csv", "w", newline="", encoding="utf-8") as fh:
+    txt_path, csv_path = out_dir / f"{name}.txt", out_dir / f"{name}.csv"
+    txt_path.write_text(text, encoding="utf-8")
+    with open(csv_path, "w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
         writer.writeheader()
         writer.writerows(rows)
-    print(f"\nSaved {out_dir / 'results.txt'} and {out_dir / 'results.csv'}")
+    print(f"\nSaved {txt_path} and {csv_path}")
 
 
 # The layout write_decks uses.
@@ -1170,27 +1275,13 @@ def goldfish_plan(plan):
 def cmd_goldfish(args):
     """Play each of my decks against 40 Plains that do nothing, and report the turns each took to win."""
     out_dir = Path(args.out)
-    plan_path = out_dir / "plan.json"
-    if not plan_path.exists():
-        raise SimError(f"No {plan_path}; run build (or import) first.")
-    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    plan = load_plan(out_dir, opponents=False)
     deck_dir = out_dir / "decks"
     deck_dir.mkdir(exist_ok=True)
     (deck_dir / "goldfish.dck").write_text(GOLDFISH_DECK, encoding="utf-8")
     plan = goldfish_plan(plan)
-
-    def show(done_games, total_games, job, cached, eta):
-        note = " (from earlier run)" if cached else ""
-        print(f"  {done_games}/{total_games} games done{note}, about {eta / 60:.0f} min left")
-
     pairs = [(i, 0) for i in range(len(plan["mine"]))]
-    try:
-        stats = run_sim(plan, pairs, args, show, log_prefix="goldfish_")
-    except KeyboardInterrupt:
-        # run_sim has already stopped its workers and ended the Forge processes it started.
-        print("Stopped. Finished batches are kept; run goldfish again to resume.", file=sys.stderr)
-        sys.exit(130)
-    goldfish_report(plan, stats, out_dir)
+    goldfish_report(plan, run_sim_cli(plan, pairs, args, "goldfish", log_prefix="goldfish_"), out_dir)
 
 
 def goldfish_report(plan, stats, out_dir):
@@ -1243,14 +1334,7 @@ def goldfish_report(plan, stats, out_dir):
               "A deck that wins consistently is usually on the draw after game 1, because Forge has the previous "
               "game's loser play first. --batch 1 starts a new match for each game: that reduces the skew but "
               "doesn't force an even split, and each game then waits about 15 s for Forge to start."]
-    text = "\n".join(lines)
-    print(text)
-    (out_dir / "goldfish.txt").write_text(text, encoding="utf-8")
-    with open(out_dir / "goldfish.csv", "w", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
-        writer.writeheader()
-        writer.writerows(rows)
-    print(f"\nSaved {out_dir / 'goldfish.txt'} and {out_dir / 'goldfish.csv'}")
+    save_report("\n".join(lines), rows, out_dir, "goldfish")
 
 
 def positive_int(text):
