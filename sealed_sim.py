@@ -25,6 +25,7 @@ import math
 import os
 import re
 import signal
+import stat
 import statistics
 import subprocess
 import sys
@@ -196,8 +197,12 @@ def fetch_card_data(entries, cache_path):
             saved = json.loads(cache_path.read_text(encoding="utf-8"))
         except ValueError:  # broken JSON, or not UTF-8
             saved = None
+        info = cache_path.lstat()
         if isinstance(saved, dict) and all(isinstance(saved.get(part), dict) for part in cache):
             cache = saved
+        elif not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:  # saving it would overwrite what it links to
+            raise SimError(f"{cache_path} is damaged, and it's a link or not a plain file, so it isn't replaced.\n"
+                           "Remove or replace it, then build again.")
         else:  # like the desktop app, which passes a cache on only when it's whole
             print(f"  {cache_path.name} was damaged; looking the cards up again.")
 
@@ -498,9 +503,23 @@ def validate_deck(deck, pool):
     lookup = {n.lower(): n for n in pool}
     errors, total, used = [], 0, {}
     likelihood = deck.get("likelihood")
-    if likelihood is not None and type(likelihood) not in (int, float):  # None: write_decks reads it as 0
+    try:  # None: write_decks reads it as 0, and scales the rest
+        weight = likelihood is None or type(likelihood) in (int, float) and math.isfinite(likelihood)
+    except OverflowError:  # a whole number too large for a float
+        weight = False
+    if not weight:
         errors.append(f"likelihood {json.dumps(likelihood)} is not a number (0 to 1)")
-    for item in deck.get("main", []):
+    for field in ("colors", "plan", "sideboard_notes"):  # write_decks puts them in decks.md and plan.json
+        if field in deck and not isinstance(deck[field], str):
+            errors.append(f"{field} is not text")
+    main = deck.get("main", [])
+    if not isinstance(main, list):
+        errors.append("main is not a list of cards")
+        main = []
+    for item in main:
+        if not isinstance(item, dict):
+            errors.append(f"{json.dumps(item)} in main is not a card with a count and a name")
+            continue
         name, count = str(item.get("name", "")).strip(), item.get("count")
         if type(count) is not int:  # not bool, float or text, like the schema's integer
             errors.append(f'"{name}": the count {json.dumps(count)} is not a whole number')
@@ -527,11 +546,18 @@ def validate_deck(deck, pool):
 
 def validate_all(result, my_pool, opp_pool):
     """Every problem that keeps the decks from being written, so a reply that has any writes nothing."""
-    problems = []
+    problems = [] if isinstance(result.get("analysis", ""), str) else ["Analysis: not text"]
     for side, pool, key in (("My", my_pool, "my_decks"), ("Opponent", opp_pool, "opponent_decks")):
-        if not result.get(key):
+        decks = result.get(key) or []
+        if not isinstance(decks, list):
+            problems.append(f"{side} decks: not a list")
+            continue
+        if not decks:
             problems.append(f"{side} decks: none submitted")
-        for n, deck in enumerate(result.get(key, []), 1):
+        for n, deck in enumerate(decks, 1):
+            if not isinstance(deck, dict):
+                problems.append(f"{side} deck {n}: not a deck")
+                continue
             name = deck.get("name")
             named = isinstance(name, str) and name.strip()  # write_decks names the files after it
             if not named:
@@ -708,7 +734,8 @@ def cmd_import(args):
     problems = validate_all(result, pools["mine"], pools["theirs"])
     if problems:
         print("Deck problems:\n  " + "\n  ".join(problems))
-        raise SimError("Ask Claude to fix the problems above, then import again.")
+        raise SimError(f"The decks in {args.reply} have the problems above.\n"
+                       "Ask Claude to fix them, then import again.")
     finish_decks(result, out_dir)
 
 
@@ -1098,15 +1125,28 @@ def run_sim(plan, pairs, args, progress=None, cancel=None, log_prefix="", ready=
                         kill_tree(proc)
 
 
-def load_plan(out_dir):
-    """plan.json from build or import, for sim and goldfish. A missing or damaged one is a SimError."""
+def load_plan(out_dir, opponents=True):
+    """plan.json from build or import, for sim and goldfish (opponents=False: it plays only my decks).
+    A missing or damaged one, or one without decks to play, is a SimError, before anything is written."""
     plan_path = out_dir / "plan.json"
     if not plan_path.exists():
         raise SimError(f"No {plan_path}; run build (or import) first.")
     try:
-        return json.loads(plan_path.read_text(encoding="utf-8"))
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
     except ValueError as err:  # broken JSON, or not UTF-8
         raise SimError(f"{plan_path} is damaged ({err}); run build (or import) again.")
+    if not (isinstance(plan, dict) and playable(plan.get("mine"))
+            and (not opponents or playable(plan.get("theirs"), weighted=True))):
+        raise SimError(f"{plan_path} is damaged (its decks are missing or incomplete); run build (or import) again.")
+    return plan
+
+
+def playable(decks, weighted=False):
+    """One side of plan.json as run_sim and the reports read it: a label and a file per deck, and a likelihood
+    (a number, 0 if left out) for weighted."""
+    return isinstance(decks, list) and bool(decks) and all(
+        isinstance(d, dict) and isinstance(d.get("label"), str) and isinstance(d.get("file"), str)
+        and (not weighted or type(d.get("likelihood", 0)) in (int, float)) for d in decks)
 
 
 def run_sim_cli(plan, pairs, args, command, **options):
@@ -1214,7 +1254,7 @@ def goldfish_plan(plan):
 def cmd_goldfish(args):
     """Play each of my decks against 40 Plains that do nothing, and report the turns each took to win."""
     out_dir = Path(args.out)
-    plan = load_plan(out_dir)
+    plan = load_plan(out_dir, opponents=False)
     deck_dir = out_dir / "decks"
     deck_dir.mkdir(exist_ok=True)
     (deck_dir / "goldfish.dck").write_text(GOLDFISH_DECK, encoding="utf-8")

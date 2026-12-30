@@ -155,7 +155,8 @@ class SimErrorTest(TempDirTest):
                            "Ask Claude for the whole JSON again, save it there, and import again."),
             "cmd_import_bad_decks": (lambda: sealed_sim.cmd_import(
                 argparse.Namespace(out=str(self.dir), reply=str(no_decks))),
-                                     "Ask Claude to fix the problems above, then import again."),
+                                     f"The decks in {no_decks} have the problems above.\n"
+                                     "Ask Claude to fix them, then import again."),
             "cmd_import_no_pools": (lambda: sealed_sim.cmd_import(
                 argparse.Namespace(out=str(self.dir / "empty"), reply=str(reply))),
                                     f"No pools.json in {self.dir / 'empty'}; run build --manual first."),
@@ -872,6 +873,16 @@ class BuildCommandTest(TempDirTest):
                                    "Opponent deck 'Bolts': -1x \"Mountain\": every count must be at least 1"]))
         self.assertEqual(json.loads(self.files()["claude_reply.json"]), self.result())
 
+    def test_fields_of_the_wrong_type_are_sent_back_to_be_fixed(self):
+        bad = self.result("Horta")
+        bad["opponent_decks"][0]["plan"] = None
+        bad["opponent_decks"][1]["likelihood"] = 10 ** 400
+        self.replies = [bad, self.result()]
+        self.build()
+        self.check_requests((bad, ["Opponent deck 'Burn': plan is not text",
+                                   f"Opponent deck 'Bolts': likelihood {10 ** 400} is not a number (0 to 1)"]))
+        self.assertEqual(json.loads(self.files()["claude_reply.json"]), self.result())
+
     def test_a_reply_in_plain_text_is_asked_again_for_the_decks(self):
         # The default model can't be made to use the tool, so it may answer in text and end normally.
         text_only = {"content": [{"type": "thinking", "thinking": "Hm.", "signature": "sig"},
@@ -977,6 +988,31 @@ class BuildCommandTest(TempDirTest):
                 cache = json.loads(self.files()["card_cache.json"])
                 self.assertEqual((sorted(cache), sorted(cache["by_id"])), (["by_id", "by_name"], ["id-1", "id-2"]))
                 self.assertIn("plan.json", self.files())
+
+    def test_a_damaged_card_cache_that_is_a_link_stops_before_any_lookup_and_its_target_stays(self):
+        self.run_dir.mkdir()
+        cache, target = self.run_dir / "card_cache.json", self.dir / "not a cache.txt"
+        for kind in ("symbolic link", "hard link"):
+            with self.subTest(kind):
+                target.write_bytes(b"someone's notes \x00\xff")
+                cache.unlink(missing_ok=True)
+                try:
+                    os.link(target, cache) if kind == "hard link" else cache.symlink_to(target)
+                except OSError:
+                    self.skipTest(f"This user can't make a {kind}")
+                with self.assertRaises(SystemExit) as cm:
+                    self.build()
+                self.assertEqual(cm.exception.code, f"{cache} is damaged, and it's a link or not a plain file, "
+                                                    "so it isn't replaced.\nRemove or replace it, then build again.")
+                self.assertEqual(target.read_bytes(), b"someone's notes \x00\xff")
+                self.assertEqual(self.calls, [])  # no lookup on Scryfall, no request to Claude
+                # A whole cache behind a link is read and saved through it, as before.
+                target.write_text('{"by_id": {}, "by_name": {}}', encoding="utf-8")
+                self.replies = [self.result()]
+                self.build()
+                self.check_requests()
+                self.assertEqual(sorted(json.loads(target.read_text(encoding="utf-8"))["by_id"]), ["id-1", "id-2"])
+                self.calls.clear()
 
     def old_decks(self, name):
         path = self.run_dir / name
@@ -1408,6 +1444,7 @@ class ImportCommandTest(TempDirTest):
 
         def count_below_1(r):
             r["my_decks"][0]["main"].append({"count": -1, "name": "Horta"})
+        self.reply = self.dir / "Claude week 6.txt"  # the message names the file it was given
         for damage, problem in (
                 (no_name, "My deck 1: has no name"),
                 (count_in_words, "Opponent deck 'Burn': \"Forest\": the count \"three\" is not a whole number"),
@@ -1417,9 +1454,44 @@ class ImportCommandTest(TempDirTest):
                 result = self.result()
                 damage(result)
                 out, code = self.run_import(json.dumps(result))
-                self.assertEqual(code, "Ask Claude to fix the problems above, then import again.")
+                self.assertEqual(code, f"The decks in {self.reply} have the problems above.\n"
+                                       "Ask Claude to fix them, then import again.")
                 self.assertEqual(out, f"Deck problems:\n  {problem}\n")
-                self.assertEqual(self.files(), ["pools.json", "reply.json"])
+                self.assertEqual(self.files(), ["Claude week 6.txt", "pools.json"])
+
+    def test_fields_of_the_wrong_type_are_deck_problems_and_the_files_there_stay_as_they_are(self):
+        old = {"plan.json": b"old plan", "decks.md": b"old summary", "decks/me1_Old.dck": b"old deck"}
+        (self.dir / "decks").mkdir()
+        for name, data in old.items():
+            (self.dir / name).write_bytes(data)
+        big = 10 ** 400  # a whole number too large for a float
+
+        def opp(**fields):
+            return lambda r: r["opponent_decks"][0].update(fields)
+        for damage, problems in (
+                (opp(plan=None), ["Opponent deck 'Burn': plan is not text"]),
+                (lambda r: r.update(analysis=["Green"]), ["Analysis: not text"]),
+                (lambda r: r["my_decks"][0].update(colors=5), ["My deck 'Stompy': colors is not text"]),
+                (opp(sideboard_notes=["Bolt"]), ["Opponent deck 'Burn': sideboard_notes is not text"]),
+                (opp(likelihood=big), [f"Opponent deck 'Burn': likelihood {big} is not a number (0 to 1)"]),
+                (opp(likelihood=float("nan")), ["Opponent deck 'Burn': likelihood NaN is not a number (0 to 1)"]),
+                (opp(likelihood=float("inf")),
+                 ["Opponent deck 'Burn': likelihood Infinity is not a number (0 to 1)"]),
+                (lambda r: r.update(my_decks=[None]), ["My deck 1: not a deck"]),
+                (lambda r: r.update(opponent_decks={"name": "Burn"}), ["Opponent decks: not a list"]),
+                (lambda r: r["my_decks"][0]["main"].append(None),
+                 ["My deck 'Stompy': null in main is not a card with a count and a name"]),
+                (lambda r: r["my_decks"][0].update(main="40 Forest"),
+                 ["My deck 'Stompy': main is not a list of cards", "My deck 'Stompy': only 0 cards (needs at least 40)"])):
+            with self.subTest(problems[0]):
+                result = self.result()
+                damage(result)
+                out, code = self.run_import(json.dumps(result))
+                self.assertEqual(code, f"The decks in {self.reply} have the problems above.\n"
+                                       "Ask Claude to fix them, then import again.")
+                self.assertEqual(out, "Deck problems:\n  " + "\n  ".join(problems) + "\n")
+                self.assertEqual({p.relative_to(self.dir).as_posix(): p.read_bytes() for p in self.dir.rglob("*")
+                                  if p.is_file() and p.name not in ("pools.json", "reply.json")}, old)
 
 
 class SlugTest(unittest.TestCase):
@@ -2364,6 +2436,37 @@ class CmdSimTest(TempDirTest):
                 self.assertTrue(message.startswith(f"{plan} is damaged (") and
                                 message.endswith("); run build (or import) again."), message)
                 self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["plan.json"])
+
+    def test_a_plan_without_decks_to_play_is_a_plain_message_and_the_old_reports_stay(self):
+        old = {name: f"old {name}".encode() for name in ("results.txt", "results.csv", "goldfish.txt", "goldfish.csv",
+                                                         "forge.jar")}  # with a jar, no pairs would reach the reports
+        for name, data in old.items():
+            (self.dir / name).write_bytes(data)
+        me, opp = {"label": "Me1", "file": "me1.dck"}, {"label": "Opp1", "file": "opp1.dck", "likelihood": 1}
+        plans = {"sim": [{"mine": [], "theirs": []}, {}, [], {"mine": [me]}, {"mine": [me], "theirs": []},
+                         {"mine": [None], "theirs": [opp]}, {"mine": [{"label": "Me1"}], "theirs": [opp]},
+                         {"mine": [me], "theirs": [dict(opp, likelihood="60%")]}],
+                 "goldfish": [{"mine": [], "theirs": [opp]}, {}, {"theirs": [opp]}, {"mine": [None]},
+                              {"mine": [{"file": "me1.dck"}]}, {"mine": me}]}
+        for command, damaged in plans.items():
+            for plan in damaged:
+                with self.subTest(command=command, plan=plan):
+                    path = self.write("plan.json", json.dumps(plan))
+                    argv = ["sealed_sim.py", command, "--forge", str(self.dir / "forge.jar"), "--out", str(self.dir)]
+                    with mock.patch.object(sys, "argv", argv), self.assertRaises(SystemExit) as cm:
+                        sealed_sim.main()  # Forge can't start: setUpModule refuses it
+                    self.assertEqual(cm.exception.code, f"{path} is damaged (its decks are missing or incomplete); "
+                                                        "run build (or import) again.")
+                    self.assertEqual({name: (self.dir / name).read_bytes() for name in old}, old)
+                    self.assertEqual(sorted(p.name for p in self.dir.iterdir()), sorted([*old, "plan.json"]))
+
+    def test_goldfish_needs_only_my_decks(self):
+        self.write("plan.json", json.dumps({"mine": self.plan["mine"]}))
+        with mock.patch.object(sealed_sim, "run_sim", return_value={}) as run_sim, \
+                mock.patch.object(sealed_sim, "goldfish_report") as goldfish_report:
+            sealed_sim.cmd_goldfish(self.args)
+        self.assertEqual(run_sim.call_args.args[1], [(0, 0), (1, 0)])
+        goldfish_report.assert_called_once()
 
 
 GOLDFISH_COLUMNS = ["my_deck", "side", "games", "wins", "not_won", "median_turns", "q1_turns", "q3_turns",
