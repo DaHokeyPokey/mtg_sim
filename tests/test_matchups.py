@@ -885,10 +885,10 @@ class BuildTest(MatchupsTest):
         def build(kind, step, rest=False, links=True):
             """Returns the error after the kind of build where this step of saving it fails, with rest every later one
             too. FAULTS.left is above 0 if it has fewer steps."""
-            def build_then_count(*args):
+            def build_then_count(*args, **options):
                 try:
                     with self.half_written("decks.md") if kind == "only decks.md fails" else contextlib.nullcontext():
-                        engine(*args)
+                        engine(*args, **options)
                 finally:
                     FAULTS.start(step, rest)
             self.angels = 3 if kind == "wrong decks" else 2
@@ -1070,6 +1070,25 @@ class BuildTest(MatchupsTest):
         self.during = during
         self.assertEqual(self.build(), "")
         self.assertEqual(sorted(self.files()), sorted([*self.BUILT, "matchup.json"]))
+
+    def test_cards_without_text_stop_the_build_before_claude_and_are_named_once(self):
+        self.mine.write_text("Quantity,Name\n2,Serra Angel\n1,Gornn\n1,Gornn\n", encoding="utf-8")
+        self.opp.write_text("1 Shock\n1 Horta *F*\n", encoding="utf-8")  # Scryfall returns Serra Angel and Shock
+        self.assertEqual(self.build(), "No card text was found for these cards, so nothing was sent to Claude:\n"
+                                       "  Gornn (in mine.csv)\n  Horta (in opp.txt)\n"
+                                       "Correct the pool files, then build again.")
+        self.assertEqual(self.requests, ["cards"])
+        self.assertNotIn("plan.json", self.files())
+
+    def test_a_pool_file_in_a_format_that_is_not_recognized_stops_the_build_before_claude(self):
+        self.opp = self.dir / "opp.csv"
+        self.opp.write_text("Quantity;Name\n2;Shock\n1;Serra Angel\n", encoding="utf-8")
+        self.assertEqual(self.build(), "No card text was found for these cards, so nothing was sent to Claude:\n"
+                                       "  every card in opp.csv: Quantity;Name, 2;Shock, 1;Serra Angel. Its format may "
+                                       "not be recognized, for example a CSV with semicolons. If so, save it as a CSV "
+                                       "with commas, or as a list like 2 Horta.\n"
+                                       "Correct the pool files, then build again.")
+        self.assertEqual(self.requests, ["cards"])
 
     def test_a_pool_that_is_a_file_the_app_writes_is_refused(self):
         pool = b"Quantity,Name\n2,Serra Angel\n"
