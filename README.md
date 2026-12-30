@@ -131,3 +131,12 @@ The app's two fonts, Cinzel and Cormorant Garamond, are included under the SIL O
 - **"plan.json is damaged"**: `sim` and `goldfish` can't read it, or it has no decks to play (`goldfish` needs only yours). Nothing is written, so earlier results stay. Run `build` (or `import`) again to write it anew.
 - **"card_cache.json was damaged"**: `build` looks the cards up on Scryfall again and saves a whole `card_cache.json`. If the damaged file is a link, `build` stops instead, so the file it links to isn't overwritten. It also stops, without opening it, when `card_cache.json` is a folder or another special file. Remove or replace it, then build again.
 - **Stopping a run**: press Ctrl+C and let it finish stopping; it tries to stop every Forge it started and names any it couldn't, so you can end that process yourself. On Windows, a `java` launcher that has already exited can leave its Java running without a warning. On Mac/Linux, closing the terminal window instead can leave Forge running until its batch ends.
+
+## Contributing
+
+### Branches
+
+- `nightly` is the default branch. Start each change on a `feature/<n>-<slug>` branch made from `nightly` (`<n>` is the issue number, e.g. `feature/74-nightly-branch`) and open its pull request against `nightly`. Pull requests are merged with a merge commit.
+- `main` holds releases. A release pull request merges `nightly` into `main`, only with the owner's OK.
+- An urgent fix goes on a `hotfix/<n>-<slug>` branch made from `main` and is merged into `main`. Then `main` is merged into `nightly`.
+- Nothing enforces this (the repository is private, on GitHub's free plan): it's a convention.
