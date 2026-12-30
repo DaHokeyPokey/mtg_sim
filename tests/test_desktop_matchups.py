@@ -88,7 +88,8 @@ class FakeBuild:
     def __init__(self):
         self.calls, self.todo, self.thread = [], queue.Queue(), None
 
-    def __call__(self, mine, opp, out_dir, model, notes, progress):
+    def __call__(self, mine, opp, out_dir, model, notes, progress, stop_on_unknown):
+        assert stop_on_unknown  # the app never pays for decks built from cards without text
         self.calls.append((mine, opp, out_dir.parent, model, notes))  # it builds into a folder in the matchup
         self.thread = threading.current_thread()
         while True:

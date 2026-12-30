@@ -329,7 +329,7 @@ def build(engine, path, setup, model, progress):
         cache = read_own(path / "card_cache.json")
         if all(isinstance(cache.get(part), dict) for part in ("by_id", "by_name")):  # or the cards are fetched again
             (work / "card_cache.json").write_text(json.dumps(cache, indent=1), encoding="utf-8")
-        engine(setup["my_pool"], setup["opponent_pool"], work, model, setup["notes"], progress)
+        engine(setup["my_pool"], setup["opponent_pool"], work, model, setup["notes"], progress, stop_on_unknown=True)
     except BaseException as failed:
         error = failed
     problem = put_in_place(work, path, finished=not error)

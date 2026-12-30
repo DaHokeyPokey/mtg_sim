@@ -30,6 +30,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 import weakref
@@ -39,6 +40,8 @@ from pathlib import Path
 
 BASICS = {"plains", "island", "swamp", "mountain", "forest", "wastes"}
 SCRYFALL_COLLECTION = "https://api.scryfall.com/cards/collection"
+# Seconds to wait before the one more try after these HTTP errors. After a 429 Scryfall limits access for 30 s.
+SCRYFALL_BUSY = {429: 31, 500: 5, 502: 5, 503: 5, 504: 5}
 ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
 DEFAULT_MODEL = "claude-opus-5-5"
 USER_AGENT = "sealed-sim/1.0 (personal sealed deckbuilding script)"
@@ -121,7 +124,7 @@ def parse_pool(path):
             })
     else:
         for line in lines:
-            line = line.strip()
+            line = re.sub(r"\s+\*[fe]\*$", "", line.strip(), flags=re.IGNORECASE)  # a foil or etched mark
             if line.startswith(("#", "//")) or line.lower() in ("deck", "sideboard"):
                 continue
             m = re.match(r"^(\d+)\s*x?\s+(.+?)(?:\s+\((\w+)\)(?:\s+(\S+))?)?$", line)
@@ -179,6 +182,12 @@ def slim_card(card):
     }
 
 
+def plain_name(name):
+    """A card name to compare: no accents or capitals, and "A/B" is "A // B"."""
+    name = "".join(c for c in unicodedata.normalize("NFKD", name) if not unicodedata.combining(c))
+    return re.sub(r"\s*/+\s*", "/", name.casefold())
+
+
 def fetch_card_data(entries, cache_path):
     """Look up every non-basic card on Scryfall (75 per request) and cache it."""
     cache = {"by_id": {}, "by_name": {}}
@@ -205,33 +214,61 @@ def fetch_card_data(entries, cache_path):
             elif e["set"] and e["number"]:
                 ids.append({"set": e["set"].lower(), "collector_number": e["number"]})
             else:
-                ids.append({"name": e["name"]})
+                ids.append({"name": e["name"].split(" // ")[0]})  # Scryfall finds "A // B" by name only as "A"
         print(f"  Scryfall: looking up {len(ids)} cards...")
-        for attempt in range(2):
+        for attempt in range(2):  # one more try after a busy server or a network error, whichever comes first
             try:
                 resp = http_json(SCRYFALL_COLLECTION, {"identifiers": ids},
                                  {"User-Agent": USER_AGENT, "Accept": "application/json",
                                   "Content-Type": "application/json"})
                 break
             except urllib.error.HTTPError as err:
-                raise SimError(f"Scryfall error {err.code}{error_detail(err, 300)}")
+                detail = error_detail(err, 300)
+                if attempt or err.code not in SCRYFALL_BUSY:
+                    raise SimError(f"Scryfall error {err.code}{detail}")
+                wait = SCRYFALL_BUSY[err.code]
+                print(f"  Scryfall busy ({err.code}), retrying in {wait}s...")
             except (OSError, http.client.IncompleteRead) as err:  # dropped, DNS, timeout or cut-off reply
                 reason, _ = net_error(err)
                 if attempt:
                     raise SimError(f"Couldn't reach Scryfall ({reason}); check your connection and try again.")
+                wait = 5
                 print(f"  Network error ({reason}), retrying in 5s...")
-                time.sleep(5)
+            time.sleep(wait)
         for card in resp.get("data", []):
             s = slim_card(card)
             cache["by_id"][card["id"]] = s
             cache["by_name"][s["name"].lower()] = s
             cache["by_name"][card["name"].lower()] = s
-        for nf in resp.get("not_found", []):
-            print(f"  WARNING: Scryfall could not find {nf}")
-        time.sleep(0.15)  # Scryfall asks for ~10 requests/second at most
+            names = (plain_name(s["name"]), plain_name(card["name"]))
+            # Under each line's spelling too, whichever request found the card, but only if it's this card (not,
+            # say, Ugin for Shock): a line's set and number only find a card, its name says which card it is.
+            for e in todo:
+                if plain_name(e["name"]) in names:  # a front face keeps its name: Forge knows the card by it
+                    spelled = s if s["name"] != card["name"] else dict(s, name=e["name"])
+                    cache["by_name"].setdefault(e["name"].lower(), spelled)
+        time.sleep(0.5)  # Scryfall allows 2 requests/second to /cards/collection
 
     cache_path.write_text(json.dumps(cache, indent=1), encoding="utf-8")
     return cache
+
+
+NO_TEXT = "(card text not found)"
+
+
+def without_text(files, pools):
+    """A line for each card of the pools that has no text, or for a pool none of whose cards has any: its first
+    few cards, and that its format may not be recognized."""
+    lines = []
+    for file, pool in zip(files, pools):
+        missing = [name for name, row in pool.items() if row["card"]["text"] == NO_TEXT]
+        if missing and len(missing) == len(pool):
+            named = ", ".join(missing[:5]) + (f" and {len(missing) - 5} more" if len(missing) > 5 else "")
+            lines.append(f"every card in {file}: {named}. Its format may not be recognized, for example a CSV with "
+                         "semicolons. If so, save it as a CSV with commas, or as a list like 2 Horta.")
+        else:
+            lines += [f"{name} (in {file})" for name in missing]
+    return list(dict.fromkeys(lines))  # once, when both pools are the same file
 
 
 def build_pool(entries, cache):
@@ -243,7 +280,7 @@ def build_pool(entries, cache):
         info = (e["id"] and cache["by_id"].get(e["id"])) or cache["by_name"].get(e["name"].lower())
         if info is None:
             info = {"name": e["name"], "cost": "?", "mv": 0, "type": "?", "pt": "", "rarity": "",
-                    "colors": "?", "text": "(card text not found)"}
+                    "colors": "?", "text": NO_TEXT}
         name = info["name"]
         pool.setdefault(name, {"qty": 0, "card": info})
         pool[name]["qty"] += e["qty"]
@@ -505,8 +542,12 @@ def no_progress(step, counts):
     """build_decks' progress when nobody follows it."""
 
 
-def prepare_pools(mine, opp, out_dir, progress=no_progress):
+def prepare_pools(mine, opp, out_dir, progress=no_progress, stop_on_unknown=False):
+    """Both pools with their card text. A card without text is a warning, or with stop_on_unknown a SimError."""
     out_dir.mkdir(parents=True, exist_ok=True)
+    files = Path(mine).name, Path(opp).name
+    if files[0] == files[1] and Path(mine).resolve() != Path(opp).resolve():
+        files = str(mine), str(opp)  # two files with one name: their paths tell them apart
     mine, theirs = load_pool(mine), load_pool(opp)
     progress("pools", tuple(sum(e["qty"] for e in entries) for entries in (mine, theirs)))
     print("Fetching card text from Scryfall...")
@@ -514,6 +555,12 @@ def prepare_pools(mine, opp, out_dir, progress=no_progress):
     my_pool, opp_pool = build_pool(mine, cache), build_pool(theirs, cache)
     (out_dir / "pools.json").write_text(json.dumps({"mine": my_pool, "theirs": opp_pool}, indent=1),
                                         encoding="utf-8")
+    unknown = without_text(files, (my_pool, opp_pool))
+    if unknown and stop_on_unknown:
+        raise SimError("No card text was found for these cards, so nothing was sent to Claude:\n  "
+                       + "\n  ".join(unknown) + "\nCorrect the pool files, then build again.")
+    for line in unknown:
+        print(f"  WARNING: no card text found for {line}")
     progress("cards", None)
     return my_pool, opp_pool
 
@@ -530,15 +577,16 @@ def finish_decks(result, my_pool, opp_pool, out_dir):
     return True
 
 
-def build_decks(mine, opp, out_dir, model=DEFAULT_MODEL, notes="", progress=no_progress):
+def build_decks(mine, opp, out_dir, model=DEFAULT_MODEL, notes="", progress=no_progress, stop_on_unknown=False):
     """Have Claude build the decks for two pool files and write them to out_dir. For build and the desktop app.
 
     progress(step, counts) is called at each step: "pools" once both are read (counts is then how many cards each
     file lists, else None), "cards" once the card text is there, "building" before each request to Claude, and
     "checked" once every deck fits its pool. Decks that still don't after two fixes raise a SimError with problems.
+    A card without text is a warning, or with stop_on_unknown (the app) a SimError before Claude is asked.
     """
     out_dir = Path(out_dir)
-    my_pool, opp_pool = prepare_pools(mine, opp, out_dir, progress)
+    my_pool, opp_pool = prepare_pools(mine, opp, out_dir, progress, stop_on_unknown)
     prompt = build_user_prompt(my_pool, opp_pool, notes)
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:

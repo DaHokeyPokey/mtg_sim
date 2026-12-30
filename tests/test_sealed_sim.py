@@ -8,6 +8,7 @@ import io
 import itertools
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -86,6 +87,12 @@ class LoadPoolTest(TempDirTest):
             # Cards after a "Sideboard" line still count as pool cards.
             {"qty": 1, "name": "Llanowar Elves", "set": "", "number": "", "id": ""},
         ])
+
+    def test_a_foil_mark_at_the_end_of_a_list_line_is_not_part_of_the_name(self):
+        path = self.write("pool.txt", "2 Tribble *F*\n1 Shock (M21) 159 *e*\nLlanowar Elves *f*\n1 Lightning *Bolt*\n")
+        self.assertEqual([(e["qty"], e["name"], e["set"], e["number"]) for e in sealed_sim.load_pool(path)],
+                         [(2, "Tribble", "", ""), (1, "Shock", "M21", "159"), (1, "Llanowar Elves", "", ""),
+                          (1, "Lightning *Bolt*", "", "")])
 
     def test_empty_file_raises_sim_error(self):
         for text in ("", "\n# only a comment\n"):
@@ -377,6 +384,33 @@ class NetworkErrorTest(unittest.TestCase):
                 self.assertEqual(len(self.calls), 2)
                 self.assertEqual(self.sleeps, [5])
                 self.assertNotIn("half of a reply", self.out.getvalue())
+
+    def scryfall_busy(self, code):
+        return urllib.error.HTTPError(sealed_sim.SCRYFALL_COLLECTION, code, "Busy", {}, io.BytesIO(b"busy"))
+
+    def test_scryfall_sends_once_more_after_a_busy_or_failing_server(self):
+        # 31 s after a 429: Scryfall limits access for 30 s. Then 0.5 s before any next request.
+        for code, wait in ((429, 31), (500, 5), (502, 5), (503, 5), (504, 5)):
+            with self.subTest(code):
+                self.network_errors([self.scryfall_busy(code)])
+                self.assertEqual(self.scryfall(), {"by_id": {}, "by_name": {}})
+                self.assertEqual(len(self.calls), 2)
+                self.assertEqual(self.sleeps, [wait, 0.5])
+                self.assertIn(f"  Scryfall busy ({code}), retrying in {wait}s...\n", self.out.getvalue())
+
+    def test_scryfall_gives_up_after_a_second_failure_of_any_kind(self):
+        reset = "Couldn't reach Scryfall (reset); check your connection and try again."
+        for errors, sleeps, message in (([503, 503], [5], "Scryfall error 503: busy"),
+                                        ([429, 429], [31], "Scryfall error 429: busy"),
+                                        ([ConnectionResetError("reset"), 503], [5], "Scryfall error 503: busy"),
+                                        ([503, ConnectionResetError("reset")], [5], reset)):
+            with self.subTest(message, errors=errors):
+                self.network_errors([self.scryfall_busy(e) if isinstance(e, int) else e for e in errors])
+                with self.assertRaises(sealed_sim.SimError) as cm:
+                    self.scryfall()
+                self.assertEqual(str(cm.exception), message)
+                self.assertEqual(len(self.calls), 2)
+                self.assertEqual(self.sleeps, sleeps)
 
     def test_http_errors_are_not_retried_as_network_errors(self):
         def http_error(url):
@@ -802,6 +836,17 @@ class BuildCommandTest(TempDirTest):
                          + "  tokens used: 300 in, 3 out\n" + fixing + "  tokens used: 400 in, 4 out\n")
         self.assertEqual(sorted(self.files()), ["card_cache.json", "claude_reply.json", "pools.json"])
 
+    def test_the_command_line_warns_about_a_card_without_text_and_goes_on(self):
+        self.opp.write_text("1 Lightning Bolt\n1 Gornn\n1 Gornn\n", encoding="utf-8")  # Scryfall doesn't return it
+        self.replies = [self.result()]
+        self.build()
+        out = self.out.getvalue()
+        self.assertIn("  WARNING: no card text found for Gornn (in opp.txt)\nAsking some-model", out)
+        self.assertEqual(out.count("Gornn"), 1)
+        self.assertEqual([url for url, *_ in self.calls], [sealed_sim.SCRYFALL_COLLECTION, sealed_sim.ANTHROPIC_URL])
+        self.assertIn("2x Gornn | ? | ? | (card text not found)", self.calls[1][1])
+        self.assertIn("plan.json", self.files())
+
     def test_a_pool_that_cannot_be_read_is_a_message_and_nothing_is_fetched(self):
         self.mine.write_text("Quantity,Name\n1,Horta,extra\n", encoding="utf-8")
         for path in (self.mine, self.dir / "gone.csv"):
@@ -930,6 +975,170 @@ class BuildPoolTest(unittest.TestCase):
                 "name": "Mystery Card", "cost": "?", "mv": 0, "type": "?", "pt": "",
                 "rarity": "", "colors": "?", "text": "(card text not found)"}},
         })
+
+
+def scryfall_card(name, text, **more):
+    return {"id": f"id-{name}", "name": name, "mana_cost": "{1}", "cmc": 1, "type_line": "Instant",
+            "rarity": "rare", "color_identity": ["W"], "oracle_text": text, **more}
+
+
+SEANCE = scryfall_card("Séance", "At the beginning of each upkeep, you may exile a creature card.")
+FIRE_ICE = scryfall_card("Fire // Ice", "", layout="split", card_faces=[
+    {"name": "Fire", "mana_cost": "{1}{R}", "oracle_text": "Fire deals 2 damage divided as you choose."},
+    {"name": "Ice", "mana_cost": "{1}{U}", "oracle_text": "Tap target permanent.\nDraw a card."}])
+FIRE_ICE_TEXT = "Fire deals 2 damage divided as you choose. // Tap target permanent. / Draw a card."
+VAULT = scryfall_card("Lim-Dûl's Vault", "Look at the top five cards of your library.")
+UGIN = scryfall_card("Ugin, the Spirit Dragon", "+2: Ugin deals 3 damage to any target.")
+DELVER = scryfall_card("Delver of Secrets // Insectile Aberration", "", layout="transform", card_faces=[
+    {"name": "Delver of Secrets", "mana_cost": "{U}", "oracle_text": "Look at the top card."},
+    {"name": "Insectile Aberration", "mana_cost": "", "oracle_text": "Flying"}])
+
+
+class CardLookupTest(TempDirTest):
+    """Which text each pool card gets from what Scryfall (stubbed) returns for the identifiers sent."""
+    # Scryfall's answer for each identifier's values. It finds a two-part card by its first part only.
+    SCRYFALL = {("dka", "20"): SEANCE, ("Seance",): SEANCE, ("mh2", "290"): FIRE_ICE, ("Fire",): FIRE_ICE,
+                ("Lim-Dul's Vault",): VAULT, ("m21", "1"): UGIN, ("isd", "51"): DELVER}
+
+    def setUp(self):
+        super().setUp()
+        self.sent, self.out = [], io.StringIO()
+        for p in (mock.patch.object(sealed_sim, "http_json", self.fake_http_json),
+                  mock.patch.object(sealed_sim.time, "sleep"),
+                  mock.patch.object(sys, "stdout", self.out)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def fake_http_json(self, url, payload=None, headers=None, timeout=60):
+        self.assertEqual(url, sealed_sim.SCRYFALL_COLLECTION)
+        self.sent += payload["identifiers"]
+        found = [(ident, self.SCRYFALL.get(tuple(ident.values()))) for ident in payload["identifiers"]]
+        return {"data": [card for _, card in found if card], "not_found": [ident for ident, card in found if not card]}
+
+    def texts(self, pool):
+        """{name: card text} of my pool when it's these lines; the opponent's has only basics."""
+        run = self.dir / "run"
+        shutil.rmtree(run, ignore_errors=True)  # no cache
+        mine, _ = sealed_sim.prepare_pools(self.write("mine.txt", pool), self.write("opp.txt", "8 Forest\n"), run)
+        return {name: row["card"]["text"] for name, row in mine.items()}
+
+    def test_a_card_scryfall_spells_otherwise_gets_its_text_under_the_pool_files_name(self):
+        for line, sent, name, text in (
+                ("1 Seance (DKA) 20", {"set": "dka", "collector_number": "20"}, "Seance", SEANCE["oracle_text"]),
+                ("1 Fire/Ice (MH2) 290", {"set": "mh2", "collector_number": "290"}, "Fire/Ice", FIRE_ICE_TEXT),
+                ("1 Seance", {"name": "Seance"}, "Seance", SEANCE["oracle_text"]),
+                ("1 Lim-Dul's Vault", {"name": "Lim-Dul's Vault"}, "Lim-Dul's Vault", VAULT["oracle_text"])):
+            with self.subTest(line):
+                self.sent.clear()
+                self.assertEqual(self.texts(line), {name: text})
+                self.assertEqual(self.sent, [sent])
+
+    def test_another_card_for_a_wrong_collector_number_gives_no_text(self):
+        self.assertEqual(self.texts("1 Seance\n1 Shock (M21) 1\n"),
+                         {"Seance": SEANCE["oracle_text"], "Shock": "(card text not found)"})
+        self.assertNotIn("Ugin", (self.dir / "run" / "pools.json").read_text(encoding="utf-8"))
+        self.assertIn("  WARNING: no card text found for Shock (in mine.txt)\n", self.out.getvalue())
+
+    def test_a_two_part_name_alone_is_looked_up_by_its_first_part(self):
+        self.assertEqual(self.texts("1 Fire // Ice\n"), {"Fire // Ice": FIRE_ICE_TEXT})
+        self.assertEqual(self.sent, [{"name": "Fire"}])
+
+    def test_a_card_forge_knows_by_its_front_face_keeps_that_name_in_every_spelling(self):
+        main = [{"name": "Delver of Secrets", "count": 1}, {"name": "Island", "count": 39}]
+        for spelling in ("Delver of Secrets//Insectile Aberration", "Delver of Secrets // Insectile Aberration"):
+            with self.subTest(spelling):
+                self.assertEqual(self.texts(f"1 {spelling} (ISD) 51\n"),
+                                 {"Delver of Secrets": "Look at the top card. // Flying"})
+                run = self.dir / "run"
+                pool = json.loads((run / "pools.json").read_text(encoding="utf-8"))["mine"]
+                self.assertEqual(sealed_sim.validate_deck({"main": main}, pool), [])
+                sealed_sim.write_decks({"my_decks": [{"name": "Tempo", "main": main}], "opponent_decks": []}, run)
+                self.assertIn("\n1 Delver of Secrets\n", (run / "decks" / "me1_tempo.dck").read_text(encoding="utf-8"))
+
+    def warnings(self):
+        return [line for line in self.out.getvalue().splitlines() if "WARNING" in line]
+
+    def both(self, mine, opp):
+        """{name: card text} of both pools, but the fillers, from these lines, using the cache there is."""
+        self.out.truncate(0)
+        self.out.seek(0)
+        pools = sealed_sim.prepare_pools(self.write("mine.txt", mine), self.write("opp.txt", opp), self.dir / "run")
+        return {name: row["card"]["text"] for pool in pools for name, row in pool.items()
+                if not name.startswith("Filler")}
+
+    def test_a_wrong_set_and_number_gets_the_text_of_its_name_found_by_any_line_in_any_request(self):
+        fillers = "".join(f"1 Filler {n}\n" for n in range(74))  # pushes the next pool's line into a second request
+        self.SCRYFALL = {**self.SCRYFALL, **{(f"Filler {n}",): scryfall_card(f"Filler {n}", "") for n in range(74)}}
+        wrong, right = "1 Seance (M21) 1\n", "1 Séance (DKA) 20\n"  # Scryfall returns Ugin for the wrong one
+        found = {"Seance": SEANCE["oracle_text"], "Séance": SEANCE["oracle_text"]}
+        for mine, opp, texts, warnings in (
+                (wrong, right, found, []), (right, wrong, found, []),
+                (wrong + fillers, right, found, []), (right + fillers, wrong, found, []),
+                ("1 Shock (M21) 1\n" + fillers, right, {"Shock": sealed_sim.NO_TEXT, "Séance": SEANCE["oracle_text"]},
+                 ["  WARNING: no card text found for Shock (in mine.txt)"])):
+            with self.subTest(mine=mine[:18], opp=opp):
+                shutil.rmtree(self.dir / "run", ignore_errors=True)  # no cache
+                self.sent.clear()
+                self.assertEqual(self.both(mine, opp), texts)
+                self.assertEqual(self.warnings(), warnings)
+                self.assertEqual(len(self.sent), 2 + 74 * (fillers in mine))  # one lookup per line, as before
+                self.assertEqual(self.out.getvalue().count("Scryfall: looking up"), 1 + (fillers in mine))
+
+    def test_a_wrong_set_and_number_gets_the_text_of_its_name_that_is_in_the_cache(self):
+        self.texts("1 Seance\n")  # leaves the card in the cache
+        self.sent.clear()
+        self.assertEqual(self.both("1 Seance (M21) 1\n", "1 Séance (DKA) 20\n"),
+                         {"Seance": SEANCE["oracle_text"], "Séance": SEANCE["oracle_text"]})
+        self.assertEqual((self.sent, self.warnings()), ([], []))
+
+    VAULT_LINE = "1 Lim-Dul's Vault\n"  # a card with text, so the pool's other card is named on its own line
+
+    def test_a_name_found_before_counts_only_under_the_same_spelling(self):
+        self.texts("1 Séance (DKA) 20\n")  # leaves the card in the cache only as séance
+        self.sent.clear()
+        self.assertEqual(self.both("1 Seance (M21) 1\n" + self.VAULT_LINE, "8 Forest\n"),
+                         {"Seance": sealed_sim.NO_TEXT, "Lim-Dul's Vault": VAULT["oracle_text"]})  # not Ugin's
+        self.assertEqual(self.sent, [{"set": "m21", "collector_number": "1"}, {"name": "Lim-Dul's Vault"}])
+        self.assertEqual(self.warnings(), ["  WARNING: no card text found for Seance (in mine.txt)"])
+
+    def test_two_lines_with_one_spelling_use_the_first_lines_lookup(self):
+        wrong, right = "1 Seance (M21) 1\n", "1 Seance (DKA) 20\n"
+        for first, second, sent, text, warnings in (
+                (wrong, right, {"set": "m21", "collector_number": "1"}, sealed_sim.NO_TEXT,
+                 ["  WARNING: no card text found for Seance (in mine.txt)"]),
+                (right, wrong, {"set": "dka", "collector_number": "20"}, SEANCE["oracle_text"], [])):
+            with self.subTest(first=first):
+                shutil.rmtree(self.dir / "run", ignore_errors=True)  # no cache
+                self.sent.clear()
+                self.assertEqual(self.both(first + second + self.VAULT_LINE, "8 Forest\n"),
+                                 {"Seance": text, "Lim-Dul's Vault": VAULT["oracle_text"]})  # one row for both lines
+                self.assertEqual(self.sent, [sent, {"name": "Lim-Dul's Vault"}])
+                self.assertEqual(self.warnings(), warnings)
+
+    def test_a_pool_without_any_card_text_names_its_first_cards_and_says_its_format_may_not_be_recognized(self):
+        for pool, named in (("8 Forest\n1 Gornn\n", "Gornn"),
+                            ("".join(f"1 Card {c}\n" for c in "ABCDEFG"),
+                             "Card A, Card B, Card C, Card D, Card E and 2 more")):
+            with self.subTest(named):
+                self.out.truncate(0)
+                self.out.seek(0)
+                self.texts(pool)
+                self.assertEqual(self.warnings(), [
+                    f"  WARNING: no card text found for every card in mine.txt: {named}. Its format may not be "
+                    "recognized, for example a CSV with semicolons. If so, save it as a CSV with commas, "
+                    "or as a list like 2 Horta."])
+
+    def test_two_files_with_one_name_are_told_apart_and_one_file_for_both_pools_is_named_once(self):
+        for folder in ("a", "b"):
+            (self.dir / folder).mkdir()
+        a, b = (self.write(f"{folder}/pool.txt", "1 Seance\n1 Gornn\n") for folder in ("a", "b"))
+        for opp, labels in ((b, [a, b]), (a, ["pool.txt"])):
+            with self.subTest(opp=str(opp)):
+                self.out.truncate(0)
+                self.out.seek(0)
+                sealed_sim.prepare_pools(a, opp, self.dir / "run")
+                self.assertEqual(self.warnings(), [f"  WARNING: no card text found for Gornn (in {label})"
+                                                   for label in labels])
 
 
 POOL = {"Horta": {"qty": 2, "card": HORTA},
