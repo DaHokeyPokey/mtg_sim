@@ -148,7 +148,7 @@ It needs no secrets: the tests never call Claude, Scryfall or Forge. Each week D
 - `nightly` is the default branch. Start each change on a `feature/<n>-<slug>` branch made from `nightly` (`<n>` is the issue number, e.g. `feature/74-nightly-branch`) and open its pull request against `nightly`. Pull requests are merged with a merge commit.
 - `main` holds releases. A release pull request merges `nightly` into `main`, only with the owner's OK.
 - An urgent fix goes on a `hotfix/<n>-<slug>` branch made from `main` and is merged into `main`. Then `main` is merged into `nightly`.
-- A ruleset protects `main`: changes reach it only through a pull request merged with a merge commit, after the checks Engine (ubuntu-latest), Engine (windows-latest) and Desktop (windows-latest) pass, and it can't be force-pushed or deleted. The rest (feature branches into `nightly`, hotfix branches) is a convention.
+- A ruleset protects `main`: changes reach it only through a pull request merged with a merge commit, after the checks Engine (ubuntu-latest), Engine (windows-latest), Desktop (ubuntu-latest) and Desktop (windows-latest) pass, and it can't be force-pushed or deleted. The rest (feature branches into `nightly`, hotfix branches) is a convention.
 
 ### Releases
 

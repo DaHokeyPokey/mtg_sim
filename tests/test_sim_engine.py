@@ -148,7 +148,10 @@ class TimeLeftTest(EngineTest):
             # Each batch, not the test game, starts here. The worker would start it while the run still reports
             # earlier ones: waiting for those reports makes the run read the clock, and get the batches, in order.
             with reported:
-                reported.wait_for(lambda: len(steps) >= len(started), timeout=10)
+                if not reported.wait_for(lambda: len(steps) >= len(started), timeout=10):
+                    # On the worker thread: run_sim raises it again for the test, as any batch error.
+                    raise AssertionError(f"Batch {len(started) + 1} waited 10 s for the run to report every batch "
+                                         f"before it: {len(started)} expected, {len(steps)} reported.")
                 started.append(job)
             return real_finished_log(job, fingerprint)
 

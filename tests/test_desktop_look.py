@@ -269,9 +269,9 @@ class LookTest(unittest.TestCase):
             self.assert_line(self.color_at(button, 12, 0), GOLD, 0.42, BUTTON)
             self.assertIn(rgb(TEXT), self.text_colors(button))
         self.assert_color(self.color_at(ok, 12, 4), GOLD)
-        self.assert_color(min(self.colors_in(ok)), ON_GOLD)
-        self.assertIn(rgb(SECONDARY), self.colors_in(dialog.api_key))
-        self.assertIn(rgb(TEXT), self.colors_in(dialog.model.lineEdit()))
+        self.assertIn(rgb(ON_GOLD), self.text_colors(ok))
+        self.assertIn(rgb(SECONDARY), self.text_colors(dialog.api_key))
+        self.assertIn(rgb(TEXT), self.text_colors(dialog.model.lineEdit()))
 
     def test_links_are_bright_gold(self):
         link = QLabel('<a href="x">HHHH</a>')
