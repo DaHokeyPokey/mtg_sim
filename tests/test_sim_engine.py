@@ -136,15 +136,28 @@ class TimeLeftTest(EngineTest):
 
     def times_left(self):
         """(games done, taken from a log, seconds left) at each step of a run whose every batch takes 60 s."""
-        now = [1000.0]
+        now, steps, started, reported = [1000.0], [], [], threading.Condition()
         clock = types.SimpleNamespace(time=lambda: now[0], monotonic=time.monotonic)
+        real_finished_log = sealed_sim.finished_log
 
         def script(proc):
             now[0] += 60
             return game_results(forge_games(proc.cmd))
-        steps = []
-        with mock.patch.object(sealed_sim, "time", clock):
-            self.run_sim(script, progress=lambda done, total, job, cached, eta: steps.append((done, cached, eta)))
+
+        def finished_log(job, fingerprint):
+            # Each batch, not the test game, starts here. The worker would start it while the run still reports
+            # earlier ones: waiting for those reports makes the run read the clock, and get the batches, in order.
+            with reported:
+                reported.wait_for(lambda: len(steps) >= len(started), timeout=10)
+                started.append(job)
+            return real_finished_log(job, fingerprint)
+
+        def progress(done, total, job, cached, eta):
+            with reported:
+                steps.append((done, cached, eta))
+                reported.notify_all()
+        with mock.patch.object(sealed_sim, "time", clock), mock.patch.object(sealed_sim, "finished_log", finished_log):
+            self.run_sim(script, progress=progress)
         return steps
 
     def test_a_whole_run(self):

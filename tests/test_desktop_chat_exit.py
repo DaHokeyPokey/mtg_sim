@@ -12,6 +12,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_desktop_exit import errors  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 APP = """
 import sys, time
@@ -43,7 +46,7 @@ window = MainWindow(lambda: QSettings(str(root / "settings.ini"), QSettings.Form
 window.show()
 window.open_matchup(root / "Week 6")
 window.page.chat.chat.ask("Why?")
-close()
+QTimer.singleShot(0, close)  # in the event loop, as a click is: Qt ignores a quit before app.exec()
 sys.exit(app.exec())
 """
 
@@ -59,7 +62,7 @@ class ExitTest(unittest.TestCase):
             done = subprocess.run([sys.executable, "-c", APP, folder], cwd=ROOT, capture_output=True, text=True,
                                   timeout=60, env=dict(os.environ, QT_QPA_PLATFORM="offscreen",
                                                        ANTHROPIC_API_KEY="sk-ant-fake-key-for-tests"))
-            self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "open False\n", ""))
+            self.assertEqual((done.returncode, done.stdout, errors(done.stderr)), (0, "open False\n", ""))
             self.assertEqual(json.loads((path / "chat.json").read_bytes()),
                              {"messages": [{"role": "user", "text": "Why?"}]})
 

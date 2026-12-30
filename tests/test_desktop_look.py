@@ -13,7 +13,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"  # before any Qt import: no test may
 
 try:
     from PySide6.QtCore import QPoint, QSettings, Qt
-    from PySide6.QtGui import QAccessible, QColor, QFontDatabase, QFontInfo, QPalette, QTextDocument
+    from PySide6.QtGui import QAccessible, QColor, QFont, QFontDatabase, QFontInfo, QPalette, QTextDocument
     from PySide6.QtWidgets import (QApplication, QComboBox, QDialogButtonBox, QLabel, QLineEdit, QListWidget,
                                    QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QTableWidget,
                                    QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
@@ -121,6 +121,15 @@ class LookTest(unittest.TestCase):
     def colors_in(self, widget):
         image = widget.grab().toImage()
         return {image.pixelColor(x, y).getRgb()[:3] for x in range(image.width()) for y in range(image.height())}
+
+    def text_colors(self, widget):
+        """colors_in, with the widget's text drawn without antialiasing. Linux's font rendering blends thin strokes
+        into the colors around them, so none of their pixels has the text's own color."""
+        font = widget.font()
+        font.setStyleStrategy(QFont.StyleStrategy.NoAntialias)
+        widget.setFont(font)
+        app.processEvents()
+        return self.colors_in(widget)
 
     def assert_color(self, actual, expected, within=2):
         expected = rgb(expected) if isinstance(expected, str) else expected
@@ -258,7 +267,7 @@ class LookTest(unittest.TestCase):
         for button in (cancel, dialog.forge_jar_browse):
             self.assert_color(self.color_at(button, 12, 4), BUTTON)
             self.assert_line(self.color_at(button, 12, 0), GOLD, 0.42, BUTTON)
-            self.assertIn(rgb(TEXT), self.colors_in(button))
+            self.assertIn(rgb(TEXT), self.text_colors(button))
         self.assert_color(self.color_at(ok, 12, 4), GOLD)
         self.assert_color(min(self.colors_in(ok)), ON_GOLD)
         self.assertIn(rgb(SECONDARY), self.colors_in(dialog.api_key))
@@ -417,8 +426,9 @@ class LookTest(unittest.TestCase):
         for button in (main, other):
             button.setEnabled(False)
             self.assert_color(self.color_at(button, 12, 4), BUTTON)
-            self.assertIn(rgb(SECONDARY), self.colors_in(button))
-            self.assertNotIn(rgb(TEXT), self.colors_in(button))
+            colors = self.text_colors(button)
+            self.assertIn(rgb(SECONDARY), colors)
+            self.assertNotIn(rgb(TEXT), colors)
 
     def test_tab_moves_through_the_dialog_in_reading_order(self):
         dialog = self.open_dialog()

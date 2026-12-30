@@ -19,7 +19,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).res
 import test_desktop_matchups as screens  # noqa: E402  (skips this module too without PySide6)
 import test_desktop_chat as chats  # noqa: E402
 from PySide6.QtCore import QPoint, Qt, QTimer  # noqa: E402
-from PySide6.QtGui import QColor, QImage, QPainter  # noqa: E402
+from PySide6.QtGui import QAccessible, QColor, QImage, QPainter  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import (QApplication, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar,  # noqa: E402
                                QPushButton, QVBoxLayout, QWidget)
@@ -42,6 +42,13 @@ def setUpModule():
     screens.setUpModule()
     app = screens.app
     unittest.addModuleCleanup(unittest.doModuleCleanups)
+
+
+def labels(widget):
+    """The labels a screen reader reads out for the widget. On Linux Qt names a list by its current entry and gives
+    its label only this way, so this is the same on every OS."""
+    relations = QAccessible.queryAccessibleInterface(widget).relations(QAccessible.RelationFlag.Label)
+    return [label.text(QAccessible.Text.Name) for label, _ in relations]
 
 
 def even(wins, losses):
@@ -1091,8 +1098,8 @@ class LayoutTest(SimScreens):
                 self.window.focusNextChild()
             radios = set(tab.modes.values())  # the arrow keys move between these
             self.assertEqual(set(controls) - radios - visited, set())
-        self.assertEqual([spoken(tab.games), spoken(tab.workers), spoken(tab.my_deck), spoken(tab.their_deck)],
-                         ["Games", "Forge at once", "My deck", "Their deck"])
+        self.assertEqual([labels(tab.games), labels(tab.workers), labels(tab.my_deck), labels(tab.their_deck)],
+                         [["Games"], ["Forge at once"], ["My deck"], ["Their deck"]])
 
     def test_all_text_fits_also_with_long_names(self):
         long = "A very long deck name with many words in it, splash green"

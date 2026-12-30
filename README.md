@@ -121,7 +121,7 @@ The app's two fonts, Cinzel and Cormorant Garamond, are included under the SIL O
 GitHub runs `.github/workflows/ci.yml` on every pull request and on every push to `nightly` and `main`, with Python 3.15:
 
 - **Engine**, on Ubuntu and Windows: with nothing installed, it runs the tests (the desktop tests skip), compiles `sealed_sim.py` and `drawsim.py`, and shows `--help` for the script and each command.
-- **Desktop**, on Windows only until the desktop tests' Linux failures (#80) are fixed: `uv sync --locked` installs PySide6 from `uv.lock`, then the tests run again with the desktop tests, offscreen.
+- **Desktop**, on Ubuntu and Windows: `uv sync --locked` installs PySide6 from `uv.lock`, then the tests run again with the desktop tests, offscreen.
 
 It needs no secrets: the tests never call Claude, Scryfall or Forge. Each week Dependabot (`.github/dependabot.yml`) checks the workflow's actions and opens a pull request to `nightly` for any that has a new version.
 
