@@ -201,5 +201,12 @@ class ReportTest(unittest.TestCase):
         self.assertAlmostEqual(result["castable_on_curve"], bears["on_curve"])
 
 
+class DescriptionTest(unittest.TestCase):
+    def test_description_names_the_test_tab(self):
+        # The desktop app's Test tab has called simulate() since #18.
+        self.assertIn("Test tab", drawsim.__doc__)
+        self.assertNotIn("Not a command yet", drawsim.__doc__)
+
+
 if __name__ == "__main__":
     unittest.main()
