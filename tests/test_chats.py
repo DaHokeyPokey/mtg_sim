@@ -371,6 +371,27 @@ class AskTest(ChatsTest):
             self.assertEqual(self.ask(QUESTION), (None, "Claude's reply was empty."))
             self.assertEqual(chats.read_chat(self.path), [QUESTION])
 
+    def test_a_reply_cut_off_at_the_length_limit_keeps_its_text_and_says_so(self):
+        self.answer = lambda: {"stop_reason": "max_tokens",
+                               "content": [{"type": "text", "text": "Take out the two Bears, because"}]}
+        cut = {"role": "assistant",
+               "text": "Take out the two Bears, because\n\n(This reply was cut off at the length limit.)"}
+        self.assertEqual(self.ask(QUESTION), (cut["text"], ""))
+        self.assertEqual(chats.read_chat(self.path), [QUESTION, cut])
+
+    def test_a_reply_cut_off_before_any_text_or_refused_says_which(self):
+        thinking = {"type": "thinking", "thinking": "Hm.", "signature": "sig"}
+        for stop, content, message in (
+                ("max_tokens", [thinking], "Claude's reply was cut off at the length limit before it had any text."),
+                ("max_tokens", [thinking, {"type": "text", "text": " \n"}],
+                 "Claude's reply was cut off at the length limit before it had any text."),
+                ("refusal", [], "Claude refused to answer this question."),
+                ("refusal", [{"type": "text", "text": "Sideboard in"}], "Claude refused to answer this question.")):
+            with self.subTest(stop=stop, content=content):
+                self.answer = lambda: {"stop_reason": stop, "content": content}
+                self.assertEqual(self.ask(QUESTION), (None, message))
+                self.assertEqual(chats.read_chat(self.path), [QUESTION])
+
     def test_nothing_is_saved_or_sent_if_a_file_cannot_be_read(self):
         pools, plan, deck = (self.path / name for name in ("pools.json", "plan.json", "decks/opp1_Burn.dck"))
         card = {"qty": 2, "card": {"name": "Shock"}}  # without its text
