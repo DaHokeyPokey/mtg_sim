@@ -1,4 +1,5 @@
-"""Leaving the desktop app during a build, in a process of its own: it must end, and end well. Skipped without PySide6.
+"""The desktop app in a process of its own: leaving it during a build, and its self-test, must end it, and end it well.
+Skipped without PySide6.
 
 Its own module, because the other test modules block subprocesses.
 """
@@ -52,6 +53,38 @@ class ExitTest(unittest.TestCase):
                 done = subprocess.run([sys.executable, "-c", APP, folder, str(pause)], cwd=ROOT, capture_output=True,
                                       text=True, timeout=60, env=dict(os.environ, QT_QPA_PLATFORM="offscreen"))
                 self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "left True\n", ""))
+
+
+# Runs python -m desktop --self-test with the fonts from the folder in argv[1].
+FONTS_FROM = """
+import runpy, sys
+from pathlib import Path
+from desktop import look
+look.FONTS = Path(sys.argv.pop(1))
+runpy.run_module("desktop", run_name="__main__")
+"""
+
+
+@unittest.skipUnless(importlib.util.find_spec("PySide6"), "PySide6 isn't installed")
+class SelfTestTest(unittest.TestCase):
+    """The check of the built app runs its self-test, so it must end by itself, and fail if the fonts don't load."""
+
+    def self_test(self, *command):
+        return subprocess.run([sys.executable, *command, "--self-test"], cwd=ROOT, capture_output=True, text=True,
+                              timeout=60, env=dict(os.environ, QT_QPA_PLATFORM="offscreen"))
+
+    def test_the_self_test_opens_the_main_window_and_ends_with_code_0(self):
+        done = self.self_test("-m", "desktop")
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
+
+    def test_the_self_test_fails_if_the_fonts_do_not_load(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "Cinzel.ttf").write_bytes(b"not a font")
+            for fonts in (Path(folder) / "missing", Path(folder)):
+                with self.subTest(fonts.name):
+                    done = self.self_test("-c", FONTS_FROM, str(fonts))
+                    self.assertEqual(done.returncode, 1)
+                    self.assertIn(f"The app's fonts didn't load from {fonts}.", done.stderr)
 
 
 if __name__ == "__main__":

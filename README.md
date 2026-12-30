@@ -82,6 +82,18 @@ python sealed_sim.py sim --out "<matchup folder>/Week 6" --forge <path to Forge 
 
 The app's two fonts, Cinzel and Cormorant Garamond, are included under the SIL Open Font License (`desktop/fonts`).
 
+### Build the app folder
+
+PyInstaller makes a folder that runs the desktop app without Python, for the system it's built on (Windows or Ubuntu). In this folder, run:
+
+```
+uv run --group build pyinstaller --noconfirm packaging/mtg_sim.spec
+```
+
+PyInstaller is only for building: it's in the `build` group of `uv.lock`, so plain `uv sync` leaves it out. The app is then in `dist/mtg_sim`: start `dist/mtg_sim/mtg_sim` (`mtg_sim.exe` on Windows). The folder holds the app, PySide6, and the fonts with their licenses. It has no API key, settings, pools or results, and no Java or Forge: set those up as above. Its version is the one in `pyproject.toml`; on Windows it's in the `.exe`'s properties. `build/` holds PyInstaller's work files. Git ignores both folders.
+
+To check that the built app starts and ends, without a window, run `QT_QPA_PLATFORM=offscreen dist/mtg_sim/mtg_sim --self-test` (in PowerShell, set `$env:QT_QPA_PLATFORM = "offscreen"` first). It opens the main window on throwaway settings, closes it after a second and ends with code 0, or with 1 if the fonts didn't load.
+
 ## Output (in the `run` folder)
 
 | File | What it is |
@@ -123,7 +135,9 @@ GitHub runs `.github/workflows/ci.yml` on every pull request and on every push t
 - **Engine**, on Ubuntu and Windows: with nothing installed, it runs the tests (the desktop tests skip), compiles `sealed_sim.py` and `drawsim.py`, and shows `--help` for the script and each command.
 - **Desktop**, on Windows only until the desktop tests' Linux failures (#80) are fixed: `uv sync --locked` installs PySide6 from `uv.lock`, then the tests run again with the desktop tests, offscreen.
 
-It needs no secrets: the tests never call Claude, Scryfall or Forge. Each week Dependabot (`.github/dependabot.yml`) checks the workflow's actions and opens a pull request to `nightly` for any that has a new version.
+`.github/workflows/build.yml` builds the app folder (see [Build the app folder](#build-the-app-folder)) on Ubuntu and Windows, for pull requests that change `packaging/`, `desktop/`, `pyproject.toml`, `uv.lock` or the workflow, and when started by hand from the Actions tab. It checks that the fonts and their licenses are in the folder, then runs the built app's `--self-test` offscreen. It isn't one of the checks `main` requires.
+
+Neither workflow needs secrets: the tests and the self-test never call Claude, Scryfall or Forge. Each week Dependabot (`.github/dependabot.yml`) checks the workflows' actions and opens a pull request to `nightly` for any that has a new version.
 
 ## If something goes wrong
 
