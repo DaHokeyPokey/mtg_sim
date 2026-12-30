@@ -1,0 +1,56 @@
+name: Build
+
+on:
+  pull_request:
+    paths:
+      - "packaging/**"
+      - "desktop/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer push to a pull request replaces its run. A run by hand gets a group of its own (its run id).
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash # the same commands on Ubuntu and Windows
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+      - name: Qt's system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libopengl0 libxkbcommon0 libfontconfig1 libdbus-1-3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Install PySide6 and PyInstaller from uv.lock
+        run: uv sync --locked --group build
+      - name: Build the app folder
+        run: uv run --no-sync pyinstaller --noconfirm packaging/mtg_sim.spec
+      - name: The fonts and their licenses are in it
+        run: ls dist/mtg_sim/_internal/desktop/fonts/{Cinzel,CormorantGaramond}{.ttf,-OFL.txt}
+      - name: The built app starts and ends by itself, offscreen
+        run: timeout 120 dist/mtg_sim/mtg_sim --self-test
