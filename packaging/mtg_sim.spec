@@ -10,8 +10,11 @@ ROOT = Path(SPECPATH).parent
 with open(ROOT / "pyproject.toml", "rb") as file:
     VERSION = tomllib.load(file)["project"]["version"]
 
+# By name, so nothing else that lands in desktop/fonts goes in. look.FONTS finds them next to look.py.
+FONTS = ["Cinzel.ttf", "Cinzel-OFL.txt", "CormorantGaramond.ttf", "CormorantGaramond-OFL.txt"]
+
 a = Analysis([str(ROOT / "desktop" / "__main__.py")], pathex=[str(ROOT)],
-             datas=[(str(ROOT / "desktop" / "fonts"), "desktop/fonts")])  # look.FONTS finds them next to look.py
+             datas=[(str(ROOT / "desktop" / "fonts" / name), "desktop/fonts") for name in FONTS])
 
 version_info = None
 if sys.platform == "win32":  # the version in the .exe's properties

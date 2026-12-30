@@ -16,10 +16,11 @@ from desktop.window import MainWindow
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
-    look.apply(app)
+    font_ids = look.apply(app)
     if "--self-test" in sys.argv[1:]:
-        fonts = list(look.FONTS.glob("*.ttf"))  # look.apply doesn't mind a missing font, the built app must have them
-        if not fonts or -1 in [QFontDatabase.addApplicationFont(str(file)) for file in fonts]:
+        # look.apply doesn't mind a missing font, the built app must have them all
+        loaded = {family for font_id in font_ids for family in QFontDatabase.applicationFontFamilies(font_id)}
+        if not loaded.issuperset(look.FAMILIES):
             sys.exit(f"The app's fonts didn't load from {look.FONTS}.")
         with tempfile.TemporaryDirectory() as folder:  # throwaway settings: the user's are never read or written
             window = MainWindow(lambda: QSettings(str(Path(folder) / "settings.ini"), QSettings.Format.IniFormat))

@@ -5,6 +5,7 @@ Its own module, because the other test modules block subprocesses.
 """
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -77,10 +78,13 @@ class SelfTestTest(unittest.TestCase):
         done = self.self_test("-m", "desktop")
         self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
 
-    def test_the_self_test_fails_if_the_fonts_do_not_load(self):
+    def test_the_self_test_fails_if_a_font_does_not_load(self):
         with tempfile.TemporaryDirectory() as folder:
             (Path(folder) / "Cinzel.ttf").write_bytes(b"not a font")
-            for fonts in (Path(folder) / "missing", Path(folder)):
+            only_cinzel = Path(folder) / "only Cinzel"
+            only_cinzel.mkdir()
+            shutil.copy(ROOT / "desktop" / "fonts" / "Cinzel.ttf", only_cinzel)
+            for fonts in (Path(folder) / "missing", Path(folder), only_cinzel):
                 with self.subTest(fonts.name):
                     done = self.self_test("-c", FONTS_FROM, str(fonts))
                     self.assertEqual(done.returncode, 1)
