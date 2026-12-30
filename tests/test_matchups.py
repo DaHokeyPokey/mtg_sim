@@ -237,6 +237,39 @@ class ListTest(MatchupsTest):
         self.at(path / "plan.json", 2026, 12, 3)
         self.assertEqual(self.row(), ("Decks built", None, ""))
 
+    def odd_results(self, make):
+        """For results.csv and then goldfish.csv: what the list shows after make(file) made it in Week 6, a matchup with
+        the older decks, and the names of the files the list opened."""
+        newer = self.built("Newer")
+        self.at(newer / "plan.json", 2026, 12, 3)
+        path = self.built()
+        for name, add in (("results.csv", lambda: self.add_results(path, {(0, 0): decided(9, 1)})),
+                          ("goldfish.csv", lambda: self.add_goldfish(path))):
+            with self.subTest(name):
+                make(path / name, add)
+                with mock.patch.object(matchups, "open", create=True, wraps=open) as opened:
+                    rows = matchups.list_matchups(self.dir, NOW)
+                self.assertEqual([(row.path.name, row.status, row.changed) for row in rows],
+                                 [("Newer", "Decks built", "3 December"), ("Week 6", "Decks built", "1 December")])
+                self.assertNotIn(name, [Path(call.args[0]).name for call in opened.call_args_list])
+
+    def test_a_results_file_that_is_not_a_regular_file_is_never_opened(self):
+        # Opening a pipe could keep the window from opening. A folder isn't a regular file either.
+        def make(file, add):
+            file.mkdir()
+            self.at(file, 2026, 12, 5)
+        self.odd_results(make)
+
+    def test_a_results_file_that_is_a_link_is_never_read(self):
+        # It could be another matchup's: neither its results nor its date are this one's.
+        def make(file, add):
+            add()
+            elsewhere = self.dir / file.name  # not in a matchup
+            file.rename(elsewhere)
+            self.at(elsewhere, 2026, 12, 5)
+            make_link(file, elsewhere)
+        self.odd_results(make)
+
     def test_a_pair_with_no_decided_games_is_not_a_result(self):
         self.add_results(self.built(), {(0, 0): dict(sealed_sim.EMPTY_STATS, draws=3, missing=2)},
                     [("m1_o1_b001.log", 9)])
@@ -260,17 +293,22 @@ class ListTest(MatchupsTest):
                                           "Me1 WU Flyers,Opp1 BR Aggro,1,1,nan\n"}.items():
             path = self.built(name)
             (path / "results.csv").write_bytes(content if isinstance(content, bytes) else content.encode())
+        # The Test tab can't read these either. A side with no games, as in the last two, is fine.
+        head = "my_deck,side,games,wins,not_won,median_turns,q1_turns,q3_turns,turn_counts\n"
         goldfish = {"goldfish columns": "a,b\n1,2\n", "goldfish not text": b"\xff\xfe\x00",
                     "goldfish numbers": "my_deck,side,games,wins\nMe1 WU Flyers,on_play,x,1\n"
-                                        "Me1 WU Flyers,on_draw,1,1\n"}
+                                        "Me1 WU Flyers,on_draw,1,1\n",
+                    "goldfish wins above games": f"{head}Me1 WU Flyers,on_play,1,2,0,6,6,6,6:2\n"
+                                                 "Me1 WU Flyers,on_draw,0,0,0,,,,\n",
+                    "goldfish cut off": f"{head}Me1 WU Flyers,on_draw,0,0,0,,,,\nMe1 WU Flyers,on_play,1\n"}
         for name, content in goldfish.items():
             path = self.add_goldfish(self.built(name))
             (path / "goldfish.csv").write_bytes(content if isinstance(content, bytes) else content.encode())
-        (self.dir / "Good" / "goldfish.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+        (self.dir / "Good" / "goldfish.csv").write_text(goldfish["goldfish cut off"], encoding="utf-8")
         self.matchup("damaged setup")
         (self.dir / "damaged setup" / "matchup.json").write_text("{", encoding="utf-8")
         rows = self.listed()
-        self.assertEqual(len(rows), 17)
+        self.assertEqual(len(rows), 19)
         self.assertEqual(rows["Good"].win_rate, 0.9)
         self.assertEqual({row.status for name, row in rows.items() if name not in ("Good", "damaged setup")},
                          {"Decks built"})

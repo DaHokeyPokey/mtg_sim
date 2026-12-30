@@ -20,7 +20,7 @@ import sealed_sim
 from desktop import matchups
 from sealed_sim import SimError
 
-SIDES = ("on_play", "on_draw")
+SIDES = matchups.SIDES
 GAMES = {"sim": 1000, "goldfish": 200}  # asked for if nothing else was
 MAX_GAMES = 100_000
 SHUFFLES = 10_000  # of the draw sim, on the play and again on the draw
@@ -188,9 +188,7 @@ def read_results(path, plan, mode):
     """State.results from the files, without what is older than the decks. Raises any error if a file is damaged."""
     if mode == "sim":
         return {pair: pair_stats(row) for pair, row in matchups.pair_rows(path, plan).items()}
-    rows = matchups.goldfish_rows(path, plan)
-    return {(i, 0): {side: goldfish_side(rows[i, side]) for side in SIDES}
-            for i in range(len(plan["mine"])) if all((i, side) in rows for side in SIDES)}
+    return {(i, 0): sides for i, sides in matchups.goldfish_results(path, plan).items()}
 
 
 def pair_stats(row):
@@ -203,17 +201,6 @@ def pair_stats(row):
             max(stats.values()) > 10 ** 9:
         raise ValueError("not a result")
     return stats
-
-
-def goldfish_side(row):
-    """A deck's games on one side, from its row in goldfish.csv."""
-    rounds = {int(turn): int(wins) for turn, wins in (item.split(":") for item in row["turn_counts"].split())}
-    games, wins = int(row["games"]), int(row["wins"])
-    if not 0 <= sum(rounds.values()) <= wins <= games <= 10 ** 9 or min(rounds.values(), default=1) < 1 or \
-            not all(0 < turn < 1000 for turn in rounds):
-        raise ValueError("not a goldfish result")
-    return {"games": games, "wins": wins, "rounds": rounds, "median": row["median_turns"],
-            "middle": (row["q1_turns"], row["q3_turns"])}
 
 
 def goldfish_stats(sides):
