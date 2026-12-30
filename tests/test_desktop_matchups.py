@@ -667,12 +667,165 @@ class BuildTest(ScreensTest):
         self.assertIn("Claude is building the decks", self.announced())
         self.assertEqual(texts(page.list).count("None yet"), 2)
         self.assert_text_fits(page)
-        self.assertFalse(page.back_button.isEnabled())
+        self.assertTrue(page.back_button.isEnabled())
         self.window.settings_action.trigger()  # the window still answers while the build thread waits
         self.assertIsInstance(app.activeModalWidget(), desktop_window.SettingsDialog)
         app.activeModalWidget().reject()
         self.build.progress("checked")
         self.wait(lambda: self.steps()[-1] == ("Done", "Checked every deck against its pool"))
+
+    def test_a_build_goes_on_when_its_page_is_left(self):
+        self.start_build()
+        self.window.page.back_button.click()
+        self.assertIsNone(self.window.page)
+        self.assertEqual(self.rows()[0][:2], ["Week 6", "Decks not built"])
+        self.window.close()  # it still asks first
+        question = app.activeModalWidget()
+        self.assertIsInstance(question, QMessageBox)
+        question.button(QMessageBox.StandardButton.Cancel).click()
+        self.build.finish()
+        self.end_build()
+        self.assertIsNone(self.window.page)  # the list stays, with the new status
+        self.assertEqual(self.rows()[0][:2], ["Week 6", "Decks built"])
+        self.assertIn("The decks for Week 6 are built", self.announced())
+        self.assertEqual(texts(self.open_row().view)[0], "Me1 WU Flyers")
+
+    def test_a_build_that_fails_after_its_page_was_left_says_why_when_it_opens(self):
+        self.start_build()
+        self.window.page.back_button.click()
+        self.build.fail(SimError("Claude API error 529"))
+        self.end_build()
+        self.assertIsNone(self.window.page)
+        self.assertIsNone(app.activeModalWidget())  # no pop-up
+        self.assertEqual(self.rows()[0][:2], ["Week 6", "Decks not built"])
+        self.assertIn("The decks for Week 6 could not be built", self.announced())
+        self.assertEqual(texts(self.open_row().view)[:2], ["No decks yet", "Claude API error 529"])
+
+    def test_a_matchup_opened_again_during_its_build_shows_how_far_it_is(self):
+        self.start_build()
+        self.build.progress("pools", (90, 1))
+        self.build.progress("cards")
+        self.wait(lambda: self.steps()[1][0] == "Done")
+        self.window.page.back_button.click()
+        self.assertIsNone(self.window.page)
+        page = self.open_row()
+        self.assertEqual(self.steps(), [
+            ("Done", "Read both pools"), ("Done", "Got the card text from Scryfall"),
+            ("In progress", "Claude is building the decks"), ("Not started", "Check every deck against its pool")])
+        self.assertIn("My pool: 90 cards. Their pool: 1 card.", texts(page.view))
+        self.assertIn("You can chat once the decks are built.", texts(page))
+        self.build.progress("checked")  # it keeps following the build
+        self.wait(lambda: self.steps()[-1] == ("Done", "Checked every deck against its pool"))
+        self.build.finish()
+        self.end_build()
+        self.assertEqual(texts(self.window.page.view)[0], "Me1 WU Flyers")
+
+    def test_only_one_build_runs_at_a_time(self):
+        other = self.folder / "Week 7"
+        other.mkdir()
+        matchups.save_setup(other, my_pool=str(self.mine), opponent_pool=str(self.opp), notes="")
+        self.start_build()
+        self.window.page.back_button.click()
+        self.assertIsNone(self.window.page)
+        page = self.open_row(self.window.list.paths.index(other))
+        notice = "Claude is building the decks for Week 6\nOnly one build can run at a time."
+        self.assertIn(notice, texts(page.view))
+        self.assertFalse(page.build_button.isEnabled())
+        page.change_button.click()
+        dialog = self.dialog()
+        dialog.build_button.click()
+        self.wait(lambda: not dialog.waiting)
+        self.assertTrue(dialog.isVisible())
+        self.assertEqual(dialog.error.text(),
+                         "Claude is building the decks for Week 6. Only one build can run at a time.")
+        self.assertEqual(len(self.build.calls), 1)
+        dialog.reject()
+        self.build.finish()
+        self.end_build()
+        page = self.window.page
+        self.assertEqual(page.path, other)  # opened again, with Build again on
+        self.assertTrue(page.build_button.isEnabled())
+        self.assertNotIn(notice, texts(page.view))
+
+    def test_build_decks_during_another_build_says_so_at_once_and_saves_nothing(self):
+        refusal = "Claude is building the decks for Week 6. Only one build can run at a time."
+        self.start_build()
+        self.window.page.back_button.click()
+        go = self.hold_reads()
+        dialog = self.new_dialog()
+        self.fill(dialog, "Week 7")
+        self.type_over(dialog.my_pool, self.mine)
+        dialog.notes.setFocus()  # leaving the field starts a read, which waits
+        dialog.build_button.click()
+        self.assertEqual((dialog.error.text(), dialog.error.isVisible()), (refusal, True))  # not after the reads
+        self.assertTrue(dialog.build_button.isEnabled())
+        go.set()
+        self.wait_for_reads()
+        self.assertEqual(dialog.error.text(), refusal)  # a read that ends later keeps it
+        self.assertEqual(dialog.my_count.text(), "3 cards")
+        self.build.finish()
+        self.end_build()
+        self.assertFalse((self.folder / "Week 7").exists())
+        self.assertEqual(len(self.build.calls), 1)  # the press wasn't kept for later
+        dialog.build_button.click()
+        self.wait(lambda: len(self.build.calls) == 2)
+        self.assertEqual(self.build.calls[1][2], self.folder / "Week 7")
+
+    def test_a_build_is_found_again_when_the_matchup_folder_is_typed_another_way(self):
+        self.enterContext(contextlib.chdir(self.dir))
+        self.settings().setValue("matchup_folder", "matchups")
+        self.start_build()
+        self.build.progress("pools", (90, 1))
+        self.wait(lambda: self.steps()[0][0] == "Done")
+        self.window.page.back_button.click()
+        self.window.settings_action.trigger()
+        settings = app.activeModalWidget()
+        settings.matchup_folder.setText(str(self.folder))  # the same folder, by its absolute path
+        settings.accept()
+        page = self.open_row()
+        self.assertEqual(texts(page.view)[0], "Building the decks")  # its own build, not another matchup's
+        self.assertEqual(self.steps()[0], ("Done", "Read both pools"))
+        page.back_button.click()
+        self.build.fail(SimError("Claude API error 529"))
+        self.end_build()
+        self.assertEqual(texts(self.open_row().view)[:2], ["No decks yet", "Claude API error 529"])
+
+    def test_the_matchup_folder_gets_the_working_folder_in_front_and_keeps_every_part(self):
+        self.enterContext(contextlib.chdir(self.dir))
+        cwd = os.getcwd()
+        for typed, folder in (("", ""), ("matchups", os.path.join(cwd, "matchups")),
+                              ("a/b/../matchups", os.path.join(cwd, "a", "b", "..", "matchups")),  # b may be a link
+                              (f'"{self.folder}"', str(self.folder))):
+            with self.subTest(typed):
+                self.settings().setValue("matchup_folder", typed)
+                self.assertEqual(self.window.matchup_folder(), folder)
+
+    def test_a_matchup_folder_through_a_link_is_the_one_the_system_opens(self):
+        store, work = self.dir / "store", self.dir / "work"
+        for parent in (store, work):
+            (parent / "matchups" / parent.name).mkdir(parents=True)  # a matchup named after its parent
+            matchups.save_setup(parent / "matchups" / parent.name, notes="")
+        (store / "child").mkdir()
+        try:
+            os.symlink(store / "child", work / "link", target_is_directory=True)
+        except OSError as error:
+            self.skipTest(f"This system doesn't make the link: {error}")
+        typed = str(work / "link" / ".." / "matchups")
+        # Through the link on macOS and Linux, that's store's folder. Windows takes "link\.." away as text first.
+        folders = [store / "matchups", work / "matchups"]
+        [intended] = [folder for folder in folders if os.path.samefile(folder, typed)]
+        [other] = [folder for folder in folders if folder != intended]
+        self.settings().setValue("matchup_folder", typed)
+        self.window.show_list()
+        self.assertEqual([row[0] for row in self.rows()], [intended.parent.name])
+        dialog = self.new_dialog()
+        self.fill(dialog, "New one")
+        self.press_build(dialog)
+        self.wait(lambda: self.build.calls)
+        self.assertTrue((intended / "New one" / "matchup.json").is_file())
+        self.assertEqual(os.listdir(other), [other.parent.name])  # untouched
+        self.build.fail(SimError("The test is over."))
+        self.end_build()
 
     def test_a_finished_build_opens_on_my_first_deck(self):
         self.start_build()

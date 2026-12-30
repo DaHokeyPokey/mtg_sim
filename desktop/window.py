@@ -1,5 +1,6 @@
 """The desktop app's main window with the list of matchups, and its dialogs."""
 from datetime import datetime
+from pathlib import Path
 
 from PySide6.QtCore import QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor
@@ -116,11 +117,12 @@ class SettingsDialog(FormDialog):
 
 class MatchupDialog(FormDialog):
     """Asks for a matchup's name, pools and notes. Build decks saves them in its folder: then that is self.path, and
-    self.setup what was saved. For a matchup that has its folder already, path is that folder and the name is fixed."""
+    self.setup what was saved. For a matchup that has its folder already, path is that folder and the name is fixed.
+    building returns the window's build that is running, if any: then Build decks says so and saves nothing."""
 
-    def __init__(self, folder, path, parent):
+    def __init__(self, folder, path, building, parent):
         super().__init__("Change pools or notes" if path else "New matchup", parent)
-        self.folder, self.path = folder, path
+        self.folder, self.path, self.building = folder, path, building
         self.reads = {}  # {pool field: the Task that reads its file now}
         self.waiting = False  # whether Build decks waits for the reads
         setup = matchups.read_setup(path) if path else matchups.SETUP
@@ -201,7 +203,14 @@ class MatchupDialog(FormDialog):
             next(field for field, problem in self.problems.items() if problem).setFocus()
 
     def accept(self):
-        """Build decks: check everything, with both files read again because they may have changed since."""
+        """Build decks: check everything, with both files read again because they may have changed since. While another
+        build runs, it says so at once, and nothing is read, saved or kept for later."""
+        if build := self.building():  # asked at each press: it may have ended since
+            # One of the problems, so a pool read that ends later keeps the message. The next press forgets it.
+            self.problems[self.build_button] = (f"Claude is building the decks for {build.path.name}. Only one build "
+                                                "can run at a time.")
+            self.error.show_error("\n".join(filter(None, self.problems.values())))
+            return
         self.problems = {self.name: "", self.my_pool: "" if typed_path(self.my_pool.text()) else "Choose your pool.",
                          self.opponent_pool: "" if typed_path(self.opponent_pool.text()) else
                          "Choose the opponent's pool."}
@@ -349,7 +358,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.new_settings = new_settings
         self.build = build
-        self.building = None  # the Task of the build that is running; only one at a time
+        self.building = None  # the Task of the build that is running, with its .path and .progress; only one at a time
         self.errors = {}  # {matchup folder: what went wrong in its last build}, while the app runs
         self.testing = None  # the sim_tab.Run that is running; only one at a time
         self.tested = {}  # {matchup folder: (plan, test, error, Run.kept) of its last test}, while the app runs
@@ -370,7 +379,12 @@ class MainWindow(QMainWindow):
         self.show_list()
 
     def matchup_folder(self):
-        return typed_path(self.new_settings().value("matchup_folder", "", str))
+        """The matchup folder from the settings as an absolute path, or "" if it isn't set. A matchup then has one path
+        whether the folder was typed relative or absolute, for its build and its errors. Only the working folder is put
+        in front: resolve() would follow links, and abspath() takes "link/.." away as text, which can name another
+        folder on macOS and Linux."""
+        folder = typed_path(self.new_settings().value("matchup_folder", "", str))
+        return folder and str(Path(folder).absolute())
 
     def open_settings(self):
         dialog = SettingsDialog(self.new_settings, self)
@@ -393,39 +407,53 @@ class MainWindow(QMainWindow):
         self.show_page(None)
         self.list.table.setFocus()
 
-    def open_matchup(self, path, building=False):
-        page = MatchupPage(path, self.errors.get(path, ""), building)
+    def open_matchup(self, path):
+        page = MatchupPage(path, self.errors.get(path, ""), self.building)
         page.back.connect(self.show_list)
         page.build.connect(lambda setup: self.start_build(path, setup))
         page.change.connect(lambda: self.edit_matchup(path))
-        page.add_chat(self.chats.panel(path, building))
+        page.add_chat(self.chats.panel(path, bool(self.building and self.building.path == path)))
         self.show_page(page)
         self.add_tests(page)  # can hide the chat, which only opens on its newest message if it was laid out before
         page.setFocus()
 
     def edit_matchup(self, path):
         """Ask for a matchup's pools and notes, then build its decks. path is None for a new matchup."""
-        dialog = MatchupDialog(self.matchup_folder(), path, self)
+        dialog = MatchupDialog(self.matchup_folder(), path, lambda: self.building, self)
         dialog.accepted.connect(lambda: self.start_build(dialog.path, dialog.setup))
         dialog.open()
 
     def start_build(self, path, setup):
         """Build a matchup's decks with exactly these pools and notes, whatever its matchup.json says by now."""
         self.errors.pop(path, None)
-        self.open_matchup(path, building=True)
         self.building = Task()
-        self.building.step.connect(self.page.show_step)
+        self.building.path, self.building.progress = path, ("", None)
+        self.building.step.connect(self.show_build_step)
         self.building.finished.connect(self.finish_build)
+        self.open_matchup(path)
         model = self.new_settings().value("model", sealed_sim.DEFAULT_MODEL, str)
         self.building.start(matchups.build, self.build, path, setup, model, self.building.step.emit)
 
+    def show_build_step(self, step, counts):
+        """Keep how far the build is, for its page, which can be left and opened again. Only the first step has the
+        pools' counts. Its page follows from here, in this thread, so it can't miss a step that came while it opened."""
+        self.building.progress = step, counts or self.building.progress[1]
+        if self.page and self.page.path == self.building.path:
+            self.page.show_step(*self.building.progress)
+
     def finish_build(self):
-        error, self.building = self.building.error, None
-        path = self.page.path  # still the matchup being built: nothing leaves its page during a build
-        if error:
-            self.errors[path] = error
-        self.open_matchup(path)
-        look.announce(self.page, error or "The decks are built")
+        build, self.building = self.building, None
+        if build.error:
+            self.errors[build.path] = build.error
+        if self.page and self.page.path == build.path:
+            self.open_matchup(build.path)
+            look.announce(self.page, build.error or "The decks are built")
+            return
+        if not self.page:
+            self.list.refresh(self.matchup_folder())
+        elif self.page.build_button:  # its Build again was off during this build
+            self.open_matchup(self.page.path)
+        look.announce(self, f"The decks for {build.path.name} {'could not be built' if build.error else 'are built'}")
 
     def add_tests(self, page):
         """Add the Test tab. It's off until there are decks, and open if this matchup is being tested now."""

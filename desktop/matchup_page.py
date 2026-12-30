@@ -115,18 +115,19 @@ def card_table(title, cards):
 
 class MatchupPage(QWidget):
     """One matchup, as its folder is when the page opens. Its tabs are in self.tabs, and the Decks tab's panels in
-    self.panels. error is what went wrong in its last build."""
+    self.panels. error is what went wrong in its last build. building is the window's Task of the build that is
+    running, if any, with the path and progress of its matchup."""
     back, change = Signal(), Signal()
     build = Signal(object)  # the pools and notes the page shows
 
-    def __init__(self, path, error="", building=False):
+    def __init__(self, path, error="", building=None):
         super().__init__()
         self.path = path
         self.plan = None  # what read_plan returned, if there are decks
         self.build_button = self.change_button = None  # only while there are no decks
         self.reached, self.pool_text = None, ""
 
-        self.back_button = QPushButton("‹", enabled=not building, accessibleName="Back to matchups")
+        self.back_button = QPushButton("‹", accessibleName="Back to matchups")
         self.back_button.setProperty("look", "back")
         self.back_button.clicked.connect(self.back)
         self.title = heading("", "matchup")
@@ -163,12 +164,12 @@ class MatchupPage(QWidget):
 
         self.views = []  # what each row of the list opens
         self.list.currentItemChanged.connect(self.open_row)
-        if building:
+        if building and building.path == path:
             self.fill_list({"mine": [], "theirs": []})
-            self.show_step()
+            self.show_step(*building.progress)
         elif not (path / "plan.json").exists():
             self.fill_list({"mine": [], "theirs": []})
-            self.show_no_decks(error)
+            self.show_no_decks(error, building and building.path.name)
         else:
             self.show_decks(error)
         self.setFocusProxy(self.list if self.list.currentItem() else self.view)
@@ -288,11 +289,12 @@ class MatchupPage(QWidget):
             layout.addLayout(column, 1)
         self.show_view(line(*top), *about, columns)
 
-    def show_no_decks(self, error):
+    def show_no_decks(self, error, other):
+        """other is the name of another matchup whose decks are being built, if any: only one build can run."""
         setup = matchups.read_setup(self.path)
         self.build_button = QPushButton("Build again")
         self.build_button.setProperty("look", "main")
-        self.build_button.setEnabled(bool(has_key() and setup["my_pool"] and setup["opponent_pool"]))
+        self.build_button.setEnabled(bool(not other and has_key() and setup["my_pool"] and setup["opponent_pool"]))
         self.build_button.clicked.connect(lambda: self.build.emit(setup))
         self.change_button = QPushButton("Change pools or notes")
         self.change_button.clicked.connect(self.change)
@@ -307,6 +309,8 @@ class MatchupPage(QWidget):
         self.show_view(look.Heading("No decks yet"),
                        *([look.ErrorLabel(error, wordWrap=True)] if error else []),
                        *([] if has_key() else [key_notice()]),
+                       *([look.NoticeLabel(f"Claude is building the decks for {other}\nOnly one build can run at a "
+                                           "time.", wordWrap=True)] if other else []),
                        fields,
                        line(self.build_button, self.change_button),
                        look.plain_label("Building again makes a new request to Claude, which is billed to your API "
