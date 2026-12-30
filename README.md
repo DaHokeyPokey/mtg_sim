@@ -116,6 +116,15 @@ The app's two fonts, Cinzel and Cormorant Garamond, are included under the SIL O
 | `--out` | run | Every command: output folder. Use a new one per opponent |
 | `--fresh` | off | `sim`, `all` and `goldfish`: ignore earlier logs. Without it, re-running `sim` (or `goldfish`) reuses a batch only if it finished every game with the same decks and settings and its log names no card Forge doesn't know. That check can't tell that Forge was replaced at the same path: after doing so, run with `--fresh` (desktop: **Start over**) to recompute the results |
 
+## Continuous integration
+
+GitHub runs `.github/workflows/ci.yml` on every pull request and on every push to `nightly` and `main`, on Ubuntu and on Windows, with Python 3.15:
+
+- **Engine**: with nothing installed, it runs the tests (the desktop tests skip), compiles `sealed_sim.py` and `drawsim.py`, and shows `--help` for the script and each command.
+- **Desktop**: `uv sync --locked` installs PySide6 from `uv.lock`, then the tests run again with the desktop tests, offscreen.
+
+It needs no secrets: the tests never call Claude, Scryfall or Forge. Each week Dependabot (`.github/dependabot.yml`) checks the workflow's actions and opens a pull request to `nightly` for any that has a new version.
+
 ## If something goes wrong
 
 - **"Forge did not report a game result"**: the script runs one test game for each matchup first (again on every resume) and shows the Forge output available for the matchup that failed. The usual causes are a wrong path or Java older than 17.
