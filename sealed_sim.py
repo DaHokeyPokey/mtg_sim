@@ -871,6 +871,9 @@ _POLL_SECS = 0.5
 # hold the pipes); also the most taskkill may take.
 _DRAIN_SECS = 10
 _WINDOWS = os.name == "nt"
+# Starts a console program without a console window: the built app has none, so each would open one. subprocess
+# has the name only on Windows; the fallback lets tests play Windows elsewhere.
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 # Launches kill_tree has claimed, so only one thread ends each. Weak, so an ended launch can still be freed.
 _KILL_CLAIMED = weakref.WeakSet()
 _KILL_CLAIM_LOCK = threading.Lock()
@@ -893,7 +896,7 @@ def kill_tree(proc):
         taskkill = os.environ.get("SystemRoot", r"C:\Windows") + r"\System32\taskkill.exe"
         try:
             subprocess.run([taskkill, "/F", "/T", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=_DRAIN_SECS)
+                           stderr=subprocess.DEVNULL, timeout=_DRAIN_SECS, creationflags=_CREATE_NO_WINDOW)
         except (OSError, subprocess.TimeoutExpired):
             pass  # taskkill missing or stuck: proc.kill() below still tries the launch itself
     else:  # even if proc exited: the group outlives its leader while any member (a wrapper's Java) is alive
@@ -935,7 +938,8 @@ def run_batch(job, base_cmd, cwd, deck_dir, args, stopped, live, halt):
         try:
             # Its own session on Mac/Linux, so kill_tree can end its whole process group (Windows ignores it).
             proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    text=True, errors="replace", start_new_session=True)
+                                    text=True, errors="replace", start_new_session=True,
+                                    creationflags=_CREATE_NO_WINDOW if _WINDOWS else 0)
         except FileNotFoundError:
             if cmd[0] != "java":
                 raise
