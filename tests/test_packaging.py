@@ -116,7 +116,9 @@ class DebPackageTest(unittest.TestCase):
         self.assertEqual(self.fields["Version"], "@VERSION@")  # build.yml puts the version in pyproject.toml there
 
     def test_it_names_the_project_and_its_repo_and_no_person(self):
-        self.assertEqual(self.fields["Maintainer"], "mtg_sim project <https://github.com/DaHokeyPokey/mtg_sim/issues>")
+        # a mailbox, as dpkg expects, and GitHub's noreply address rather than a person's
+        self.assertRegex(self.fields["Maintainer"], r"^mtg_sim project <[\w.+-]+@users\.noreply\.github\.com>$")
+        self.assertNotIn("http", self.fields["Maintainer"])
         self.assertEqual(self.fields["Homepage"], "https://github.com/DaHokeyPokey/mtg_sim")
 
     def test_it_depends_on_the_libraries_ci_installs_for_qt_and_the_two_qt_needs_on_x11(self):
@@ -323,6 +325,24 @@ class ReadmeTest(unittest.TestCase):
         for words in ("`mtg-sim_X.Y.Z_amd64.deb`", "Ubuntu 26.04", "`ubuntu-latest`", "\nsudo apt install ./mtg-sim_X.Y.Z_amd64.deb\n",
                       "`/opt/mtg-sim`", "`mtg-sim`", "Java 17", "Forge", "`ANTHROPIC_API_KEY`", "`sudo apt remove mtg-sim`"):
             self.assertIn(words, install)
+
+    def test_no_line_says_to_keep_the_api_key_in_a_startup_file_or_an_account_variable(self):
+        for line in self.readme.splitlines():
+            if "ANTHROPIC_API_KEY" in line:
+                for words in (".profile", ".bashrc", ".zshrc", "environment.d", "/etc/environment",
+                              "Edit environment variables", "setx", "SetEnvironmentVariable"):
+                    self.assertNotIn(words, line)
+
+    def test_a_menu_launch_sees_only_the_sessions_environment_so_the_key_comes_from_a_terminal_launch(self):
+        for title, menu, environment, command in (
+                ("Install on Windows", "the Start menu", "your user account's",
+                 r'from there: `& "$env:LOCALAPPDATA\Programs\Sealed deck sim\mtg_sim.exe"`.'),
+                ("Install on Ubuntu", "the app menu", "your desktop session's", "from there with `mtg-sim`.")):
+            install = heading(self.readme, title)
+            self.assertIn(f"Started from {menu}, it sees only {environment} environment, not a variable set in a terminal.",
+                          install, title)
+            self.assertIn("set `ANTHROPIC_API_KEY` in", install, title)
+            self.assertIn(f"as in [Run it](#run-it), then start the app {command}", install, title)
 
     def test_the_ci_section_claims_only_what_the_removal_check_proves(self):
         [sentence] = [s for s in heading(self.readme, "Continuous integration").split(". ") if "removes the package" in s]
