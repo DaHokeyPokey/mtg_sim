@@ -51,7 +51,7 @@ It writes `decks/goldfish.dck` (40 Plains that do nothing) and plays each of you
 
 ## Desktop app
 
-A window for the same tool. It has Claude build the decks from both pools, shows them with Claude's analysis and tests them in Forge. The commands above need no Python packages: only the desktop app uses uv and PySide6. On Windows you can install it from a release instead (see [Install on Windows](#install-on-windows)).
+A window for the same tool. It has Claude build the decks from both pools, shows them with Claude's analysis and tests them in Forge. The commands above need no Python packages: only the desktop app uses uv and PySide6. On Windows and Ubuntu you can install it from a release instead (see [Install on Windows](#install-on-windows) and [Install on Ubuntu](#install-on-ubuntu)).
 
 1. Install [uv](https://docs.astral.sh/uv/getting-started/installation/).
 2. In this folder, run `uv sync`. It downloads PySide6 (and Python 3.15 if you don't have it) and puts PySide6 in `.venv`.
@@ -61,7 +61,7 @@ A window for the same tool. It has Claude build the decks from both pools, shows
 uv run python -m desktop
 ```
 
-**File > Settings** has the Forge jar, the matchup folder (the parent folder that will hold one folder per matchup; pick one outside this repo) and the Claude model. They're kept for your user account, outside the repo (on Windows, in the registry under `HKEY_CURRENT_USER\Software\mtg_sim`). The API key comes from `ANTHROPIC_API_KEY`, so set that before you start the app. The app shows only whether it's set and never saves it.
+**File > Settings** has the Forge jar, the matchup folder (the parent folder that will hold one folder per matchup; pick one outside this repo) and the Claude model. They're kept for your user account, outside the repo (on Windows, in the registry under `HKEY_CURRENT_USER\Software\mtg_sim`; on Linux, in `~/.config/mtg_sim/mtg_sim.conf`). The API key comes from `ANTHROPIC_API_KEY`, so set that before you start the app. The app shows only whether it's set and never saves it.
 
 **New matchup** asks for a name, both pool files and optional notes for Claude. **Build decks** then makes the same Claude requests as the `build` command, billed to your API key. If Claude's decks break the pool rules, or it answers in text without decks, the build asks again by itself, up to 3 requests in all, not counting network retries (see [If something goes wrong](#if-something-goes-wrong)). If any card has no text from Scryfall, the build stops before Claude is asked, so nothing is billed, and names those cards. When no card of a pool has text, it names the first few and says the file's format may not be recognized (see [If something goes wrong](#if-something-goes-wrong)). You can go back to the list during a build: it goes on, the matchup's page shows how far it is when you open it again, and the list shows the new status when it ends. If it fails, the matchup's page says why. Only one build runs at a time. Keep the app open until it's done: closing it during a build loses the decks, and the request may still be billed. If a build fails, the matchup stays in the list, and you can build it again with the same or other pools, as long as it has no `plan.json` and nothing in its `decks` folder. The app never replaces decks that are there, not even ones the command line made; for new ones, make a new matchup. If other decks turn up in the matchup during a build, they stay, and the new ones are kept in a folder in it that the message names. Move that folder into the matchup folder to make it a matchup of its own.
 
@@ -91,6 +91,19 @@ The installer isn't signed, so the first time you run it, Windows SmartScreen ma
 - **Upgrade**: run a newer release's installer. It closes the app if it's open, replaces it where it is and keeps your settings and matchups. An older release's installer doesn't replace a newer version: it says so and stops. If Windows has the app registered but its version can't be read, every installer says so and stops: uninstall the app first, then install again.
 - **Uninstall**: in **Settings > Apps > Installed apps**. It removes only what the installer put there: your settings, matchup folders, `run/` folders and Forge stay.
 
+### Install on Ubuntu
+
+Each release on GitHub also has an Ubuntu package, `mtg-sim_X.Y.Z_amd64.deb`, under **Assets**, for 64-bit PCs (amd64). It's built on Ubuntu 26.04, which GitHub's `ubuntu-latest` is today, so it's for Ubuntu 26.04 and newer. In the folder you downloaded it to, run:
+
+```
+sudo apt install ./mtg-sim_X.Y.Z_amd64.deb
+```
+
+apt also installs the system libraries the app needs. The app goes in `/opt/mtg-sim`: start it from the app menu (**Sealed deck sim**) or with `mtg-sim`. It needs no Python or uv, but Forge and **Java 17 or newer** are still needed: set them up as in [One-time setup](#one-time-setup). The app reads the API key from `ANTHROPIC_API_KEY` as above. Started with `mtg-sim` in a terminal, it sees the variable set there. Started from the app menu, it sees it only if your desktop session has it, for example from `export ANTHROPIC_API_KEY=...` in `~/.profile`, after you log out and back in.
+
+- **Upgrade**: install a newer release's `.deb` the same way. It replaces the app where it is and keeps your settings and matchups.
+- **Uninstall**: `sudo apt remove mtg-sim`. It removes only what the package put there: your settings, matchup folders, `run/` folders and Forge stay.
+
 ### Build the app folder
 
 PyInstaller makes a folder that runs the desktop app without Python, for the system it's built on (Windows or Ubuntu). In this folder, run:
@@ -104,6 +117,8 @@ PyInstaller is only for building: it's in the `build` group of `uv.lock`, so pla
 To check that the built app starts and ends, without a window, run `QT_QPA_PLATFORM=offscreen dist/mtg_sim/mtg_sim --self-test` (in PowerShell, set `$env:QT_QPA_PLATFORM = "offscreen"` first). It opens the main window on throwaway settings, closes it after a second and ends with code 0, or with 1 if the fonts didn't load.
 
 On Windows, [Inno Setup 6.3 or later](https://jrsoftware.org/isinfo.php) (the script uses `x64compatible`) then makes the installer from that folder with `packaging/mtg_sim.iss`. Pass it the version in `pyproject.toml`: `iscc /DAppVersion=X.Y.Z packaging\mtg_sim.iss` (`ISCC.exe` is in Inno Setup's folder). It writes `dist\mtg-sim-X.Y.Z-setup.exe`.
+
+On Ubuntu, the **Build the .deb** step of `.github/workflows/build.yml` makes `dist/mtg-sim_X.Y.Z_amd64.deb` from that folder with `dpkg-deb`, which comes with Ubuntu. It puts the folder in `/opt/mtg-sim`, the `mtg-sim` command in `/usr/bin` and the menu entry, `packaging/deb/mtg-sim.desktop`, in `/usr/share/applications`, and fills in the version in `packaging/deb/control`.
 
 ## Output (in the `run` folder)
 
@@ -146,7 +161,7 @@ GitHub runs `.github/workflows/ci.yml` on every pull request and on every push t
 - **Engine**, on Ubuntu and Windows: with nothing installed, it runs the tests (the desktop tests skip), compiles `sealed_sim.py` and `drawsim.py`, and shows `--help` for the script and each command.
 - **Desktop**, on Ubuntu and Windows: `uv sync --locked` installs PySide6 from `uv.lock`, then the tests run again with the desktop tests, offscreen.
 
-`.github/workflows/build.yml` builds the app folder (see [Build the app folder](#build-the-app-folder)) on Ubuntu and Windows, for pull requests that change `packaging/`, `desktop/`, `pyproject.toml`, `uv.lock` or the workflow, when started by hand from the Actions tab, and for each release (`release.yml` runs it). It checks that the fonts and their licenses are in the folder, then runs the built app's `--self-test` offscreen. On Windows it then builds the installer and a `0.0.0` one. It installs the `0.0.0` one and upgrades it to this version, checking the registered version each time, then checks the Start menu entry and runs the installed app's `--self-test`. It installs it again over itself and runs it again, checks that the `0.0.0` setup refuses to replace it, and that both setups refuse when the registered version is deleted or can't be read. Last, it uninstalls the app and checks that the app's `mtg_sim.exe` is gone and that a setting it planted before the first install still has its value. It keeps the installer as the run's `installer` artifact. It isn't one of the checks `main` requires.
+`.github/workflows/build.yml` builds the app folder (see [Build the app folder](#build-the-app-folder)) on Ubuntu and Windows, for pull requests that change `packaging/`, `desktop/`, `pyproject.toml`, `uv.lock` or the workflow, when started by hand from the Actions tab, and for each release (`release.yml` runs it). It checks that the fonts and their licenses are in the folder, then runs the built app's `--self-test` offscreen. On Windows it then builds the installer and a `0.0.0` one. It installs the `0.0.0` one and upgrades it to this version, checking the registered version each time, then checks the Start menu entry and runs the installed app's `--self-test`. It installs it again over itself and runs it again, checks that the `0.0.0` setup refuses to replace it, and that both setups refuse when the registered version is deleted or can't be read. Last, it uninstalls the app and checks that the app's `mtg_sim.exe` is gone and that a setting it planted before the first install still has its value. On Ubuntu it builds the .deb and a `0.0.0` one instead. It installs the `0.0.0` one with apt and upgrades it to this version, checking the installed version each time, then checks the `mtg-sim` command and the menu entry and runs `mtg-sim --self-test`. Last, it removes the package and checks that `/opt/mtg-sim`, the `mtg-sim` command and the menu entry are gone and that a setting it planted before the first install still has its value. It keeps the installer as the run's `installer` artifact and the .deb as `deb`. It isn't one of the checks `main` requires.
 
 Neither workflow needs secrets: the tests and the self-test never call Claude, Scryfall or Forge. Each week Dependabot (`.github/dependabot.yml`) checks the workflows' actions and opens a pull request to `nightly` for any that has a new version.
 
@@ -177,10 +192,10 @@ Neither workflow needs secrets: the tests and the self-test never call Claude, S
 
 ### Releases
 
-Versions follow semver, still at 0.x, and live in `pyproject.toml` (`[project].version`). A release is the source and the Windows installer, and there is no fixed schedule.
+Versions follow semver, still at 0.x, and live in `pyproject.toml` (`[project].version`). A release is the source, the Windows installer and the Ubuntu package, and there is no fixed schedule.
 
 1. On a branch made from `nightly`, bump the version in `pyproject.toml`, then run `uv lock` so `uv.lock` follows it. Merge it into `nightly` as usual.
 2. Open the release pull request, `nightly` into `main`, and merge it only with the owner's OK.
 3. Tag `main`'s merge commit with the new version and push the tag: `git tag vX.Y.Z <merge commit>`, then `git push origin vX.Y.Z`.
-4. Check the release on GitHub. The tag's workflow fails without one if the tag doesn't match the version in `pyproject.toml`. Otherwise it builds and checks the installer from the tagged commit with `build.yml`, then makes the release with generated notes and the installer. Check that `mtg-sim-X.Y.Z-setup.exe` is attached: download it, install it over the previous version and start the app.
+4. Check the release on GitHub. The tag's workflow fails without one if the tag doesn't match the version in `pyproject.toml`. Otherwise it builds and checks the installer and the .deb from the tagged commit with `build.yml`, then makes the release with generated notes, the installer and the .deb. Check that `mtg-sim-X.Y.Z-setup.exe` is attached: download it, install it over the previous version and start the app. Do the same on Ubuntu with `mtg-sim_X.Y.Z_amd64.deb`: `sudo apt install ./mtg-sim_X.Y.Z_amd64.deb` over the previous version, then start the app from the app menu.
 5. Bring `nightly` up to date with `main`: merge `main` into `nightly`.

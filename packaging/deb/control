@@ -1,0 +1,9 @@
+Package: mtg-sim
+Version: @VERSION@
+Architecture: amd64
+Maintainer: mtg_sim project <https://github.com/DaHokeyPokey/mtg_sim/issues>
+Homepage: https://github.com/DaHokeyPokey/mtg_sim
+Depends: libegl1, libgl1, libopengl0, libxkbcommon0, libfontconfig1, libdbus-1-3, libxcb-cursor0, libxkbcommon-x11-0
+Description: Sealed deck sim: build sealed Magic decks with Claude and test them in Forge
+ The desktop app of mtg_sim. It needs Java 17 or newer and a Forge jar, which
+ aren't in this package, and an Anthropic API key in ANTHROPIC_API_KEY.
