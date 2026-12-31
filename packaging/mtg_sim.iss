@@ -31,16 +31,27 @@ Source: "..\dist\mtg_sim\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdi
 Name: "{autoprograms}\Sealed deck sim"; Filename: "{app}\mtg_sim.exe"
 
 [Code]
-// An older setup never replaces a newer version: it says so and stops. Setup then ends with code 1, also when silent.
+// An older setup never replaces a newer version. If the app is registered but its version can't be read, setup can't
+// tell, so every setup stops. Either way it says why and ends with code 1, also when silent.
 function InitializeSetup(): Boolean;
 var
-  Installed: String;
+  Key, Installed: String;
   InstalledVersion, ThisVersion: Int64;
 begin
   Result := True;
-  if RegQueryStringValue(HKCU, ExpandConstant('Software\Microsoft\Windows\CurrentVersion\Uninstall\{#SetupSetting("AppId")}_is1'), 'DisplayVersion', Installed)
-    and StrToVersion(Installed, InstalledVersion) and StrToVersion('{#AppVersion}', ThisVersion)
-    and (ComparePackedVersion(InstalledVersion, ThisVersion) > 0) then
+  Key := ExpandConstant('Software\Microsoft\Windows\CurrentVersion\Uninstall\{#SetupSetting("AppId")}_is1');
+  if not RegKeyExists(HKCU, Key) then
+    Exit;
+  StrToVersion('{#AppVersion}', ThisVersion);
+  // Trim: an empty version must not read as 0.0.0.0.
+  if not (RegQueryStringValue(HKCU, Key, 'DisplayVersion', Installed) and (Trim(Installed) <> '')
+    and StrToVersion(Installed, InstalledVersion)) then
+  begin
+    SuppressibleMsgBox('Sealed deck sim is installed, but setup cannot read its version. Uninstall it first, in '
+      + 'Settings > Apps > Installed apps, then run this setup again.', mbError, MB_OK, IDOK);
+    Result := False;
+  end
+  else if ComparePackedVersion(InstalledVersion, ThisVersion) > 0 then
   begin
     SuppressibleMsgBox('Sealed deck sim ' + Installed + ' is installed, which is newer than this setup ({#AppVersion}). '
       + 'Setup will not replace it.', mbError, MB_OK, IDOK);

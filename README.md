@@ -88,7 +88,7 @@ Each release on GitHub has a Windows installer, `mtg-sim-X.Y.Z-setup.exe`, under
 
 The installer isn't signed, so the first time you run it, Windows SmartScreen may say "Windows protected your PC". Click **More info**, then **Run anyway**.
 
-- **Upgrade**: run a newer release's installer. It closes the app if it's open, replaces it where it is and keeps your settings and matchups. An older release's installer doesn't replace a newer version: it says so and stops.
+- **Upgrade**: run a newer release's installer. It closes the app if it's open, replaces it where it is and keeps your settings and matchups. An older release's installer doesn't replace a newer version: it says so and stops. If Windows has the app registered but its version can't be read, every installer says so and stops: uninstall the app first, then install again.
 - **Uninstall**: in **Settings > Apps > Installed apps**. It removes only what the installer put there: your settings, matchup folders, `run/` folders and Forge stay.
 
 ### Build the app folder
@@ -103,7 +103,7 @@ PyInstaller is only for building: it's in the `build` group of `uv.lock`, so pla
 
 To check that the built app starts and ends, without a window, run `QT_QPA_PLATFORM=offscreen dist/mtg_sim/mtg_sim --self-test` (in PowerShell, set `$env:QT_QPA_PLATFORM = "offscreen"` first). It opens the main window on throwaway settings, closes it after a second and ends with code 0, or with 1 if the fonts didn't load.
 
-On Windows, [Inno Setup 6](https://jrsoftware.org/isinfo.php) then makes the installer from that folder with `packaging/mtg_sim.iss`. Pass it the version in `pyproject.toml`: `iscc /DAppVersion=X.Y.Z packaging\mtg_sim.iss` (`ISCC.exe` is in Inno Setup's folder). It writes `dist\mtg-sim-X.Y.Z-setup.exe`.
+On Windows, [Inno Setup 6.3 or later](https://jrsoftware.org/isinfo.php) (the script uses `x64compatible`) then makes the installer from that folder with `packaging/mtg_sim.iss`. Pass it the version in `pyproject.toml`: `iscc /DAppVersion=X.Y.Z packaging\mtg_sim.iss` (`ISCC.exe` is in Inno Setup's folder). It writes `dist\mtg-sim-X.Y.Z-setup.exe`.
 
 ## Output (in the `run` folder)
 
@@ -146,7 +146,7 @@ GitHub runs `.github/workflows/ci.yml` on every pull request and on every push t
 - **Engine**, on Ubuntu and Windows: with nothing installed, it runs the tests (the desktop tests skip), compiles `sealed_sim.py` and `drawsim.py`, and shows `--help` for the script and each command.
 - **Desktop**, on Ubuntu and Windows: `uv sync --locked` installs PySide6 from `uv.lock`, then the tests run again with the desktop tests, offscreen.
 
-`.github/workflows/build.yml` builds the app folder (see [Build the app folder](#build-the-app-folder)) on Ubuntu and Windows, for pull requests that change `packaging/`, `desktop/`, `pyproject.toml`, `uv.lock` or the workflow, when started by hand from the Actions tab, and for each release (`release.yml` runs it). It checks that the fonts and their licenses are in the folder, then runs the built app's `--self-test` offscreen. On Windows it then builds the installer, installs it, checks the Start menu entry and runs the installed app's `--self-test`, installs it again over itself and runs it again, and checks that a setup with an older version refuses to replace it. It keeps the installer as the run's `installer` artifact. It isn't one of the checks `main` requires.
+`.github/workflows/build.yml` builds the app folder (see [Build the app folder](#build-the-app-folder)) on Ubuntu and Windows, for pull requests that change `packaging/`, `desktop/`, `pyproject.toml`, `uv.lock` or the workflow, when started by hand from the Actions tab, and for each release (`release.yml` runs it). It checks that the fonts and their licenses are in the folder, then runs the built app's `--self-test` offscreen. On Windows it then builds the installer and a `0.0.0` one. It installs the `0.0.0` one and upgrades it to this version, checking the registered version each time, then checks the Start menu entry and runs the installed app's `--self-test`. It installs it again over itself and runs it again, checks that the `0.0.0` setup refuses to replace it, and that both setups refuse when the registered version is deleted or can't be read. Last, it uninstalls the app and checks that its files are gone and that a setting it planted before the first install is still there. It keeps the installer as the run's `installer` artifact. It isn't one of the checks `main` requires.
 
 Neither workflow needs secrets: the tests and the self-test never call Claude, Scryfall or Forge. Each week Dependabot (`.github/dependabot.yml`) checks the workflows' actions and opens a pull request to `nightly` for any that has a new version.
 

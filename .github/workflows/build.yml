@@ -34,7 +34,9 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     env:
       QT_QPA_PLATFORM: offscreen
-      MSYS_NO_PATHCONV: "1" # Git Bash passes /VERYSILENT and /D... on to Windows programs as they are, not as paths
+      MSYS_NO_PATHCONV: "1" # Git Bash passes /VERYSILENT, /D..., /v and /f on to Windows programs as they are, not as paths
+      # Where setup registers the app, under the AppId in packaging/mtg_sim.iss.
+      APP_KEY: 'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{683C6BA2-B52E-41DA-A740-0482848989B4}_is1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -70,10 +72,17 @@ jobs:
           echo "VERSION=$version" >> "$GITHUB_ENV"
           iscc /DAppVersion="$version" 'packaging\mtg_sim.iss'
           iscc /DAppVersion=0.0.0 'packaging\mtg_sim.iss' # an older one, for the check that it's refused
-      - name: Install it, and the installed app starts and ends by itself, offscreen
+      - name: Install the older setup first
+        if: runner.os == 'Windows'
+        run: |
+          reg add 'HKCU\Software\mtg_sim\mtg_sim' /v ci-planted /d kept /f # a setting of the user's, which stays to the end
+          dist/mtg-sim-0.0.0-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+          reg query "$APP_KEY" /v DisplayVersion | grep -E "REG_SZ +0\.0\.0\s*$"
+      - name: Upgrade it to this version, and the installed app starts and ends by itself, offscreen
         if: runner.os == 'Windows'
         run: |
           "dist/mtg-sim-$VERSION-setup.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+          reg query "$APP_KEY" /v DisplayVersion | grep -E "REG_SZ +$VERSION\s*$"
           test -f "$(cygpath "$APPDATA")/Microsoft/Windows/Start Menu/Programs/Sealed deck sim.lnk"
           timeout 120 "$(cygpath "$LOCALAPPDATA")/Programs/Sealed deck sim/mtg_sim.exe" --self-test
       - name: Install it again over itself, and the app still starts
@@ -90,6 +99,47 @@ jobs:
             echo "::error::The older setup ended with code $code, not 1 (refused)."
             exit 1
           fi
+          reg query "$APP_KEY" /v DisplayVersion | grep -E "REG_SZ +$VERSION\s*$"
+      - name: Setup refuses when the installed version is missing or can't be read
+        if: runner.os == 'Windows'
+        run: |
+          refused() { # the older setup and this one
+            for setup in dist/mtg-sim-0.0.0-setup.exe "dist/mtg-sim-$VERSION-setup.exe"; do
+              code=0
+              "$setup" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART || code=$?
+              if [ "$code" != 1 ]; then
+                echo "::error::$setup ended with code $code, not 1 (refused)."
+                exit 1
+              fi
+            done
+          }
+          exe="$(cygpath "$LOCALAPPDATA")/Programs/Sealed deck sim/mtg_sim.exe"
+          touch -d @946684800 "$exe" # both setups hold the same file: a setup that went ahead would change its time
+          reg delete "$APP_KEY" /v DisplayVersion /f
+          refused
+          if reg query "$APP_KEY" /v DisplayVersion; then
+            echo "::error::A setup registered a version."
+            exit 1
+          fi
+          reg add "$APP_KEY" /v DisplayVersion /d not-a-version /f
+          refused
+          reg query "$APP_KEY" /v DisplayVersion | grep -E "REG_SZ +not-a-version\s*$"
+          reg add "$APP_KEY" /v DisplayVersion /d "$VERSION" /f
+          if [ "$(stat -c %Y "$exe")" != 946684800 ]; then
+            echo "::error::A setup replaced the installed app."
+            exit 1
+          fi
+      - name: The uninstaller removes the app and leaves the user's settings
+        if: runner.os == 'Windows'
+        run: |
+          app="$(cygpath "$LOCALAPPDATA")/Programs/Sealed deck sim"
+          "$app/unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+          for second in $(seq 60); do # it may return while its copy in TEMP is still removing the files
+            [ -e "$app/mtg_sim.exe" ] || break
+            sleep 1
+          done
+          test ! -e "$app/mtg_sim.exe"
+          reg query 'HKCU\Software\mtg_sim\mtg_sim' /v ci-planted
       - name: Keep the installer for release.yml
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
