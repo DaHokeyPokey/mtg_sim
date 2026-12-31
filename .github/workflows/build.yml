@@ -139,7 +139,7 @@ jobs:
             sleep 1
           done
           test ! -e "$app/mtg_sim.exe"
-          reg query 'HKCU\Software\mtg_sim\mtg_sim' /v ci-planted
+          reg query 'HKCU\Software\mtg_sim\mtg_sim' /v ci-planted | grep -E "REG_SZ +kept\s*$"
       - name: Keep the installer for release.yml
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

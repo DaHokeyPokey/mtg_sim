@@ -178,7 +178,7 @@ class BuildWorkflowTest(unittest.TestCase):
         self.assertEqual(unknown.count("\n          refused\n"), 2)  # once with the version deleted, once malformed
 
         self.assert_in_order(self.step(names[6]), '"$app/unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART',
-                             'test ! -e "$app/mtg_sim.exe"', f"reg query {setting}")
+                             'test ! -e "$app/mtg_sim.exe"', f'reg query {setting} | grep -E "REG_SZ +kept\\s*$"')
 
         keep = self.step(names[7])
         self.assertIn("uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2", keep)
@@ -224,6 +224,12 @@ class ReadmeTest(unittest.TestCase):
         install = heading(self.readme, "Install on Windows")
         for words in "`mtg-sim-X.Y.Z-setup.exe`", "SmartScreen", "**More info**", "**Run anyway**", "Java 17", "Forge":
             self.assertIn(words, install)
+
+    def test_the_ci_section_claims_only_what_the_uninstall_check_proves(self):
+        [sentence] = [s for s in heading(self.readme, "Continuous integration").split(". ") if "uninstalls" in s]
+        self.assertIn("`mtg_sim.exe`", sentence)  # CI checks that file, not all of the app's files
+        self.assertNotIn("files", sentence)
+        self.assertIn("still has its value", sentence)
 
     def test_building_the_installer_names_the_inno_setup_version_it_needs(self):
         self.assertIn("Inno Setup 6.3 or later", heading(self.readme, "Build the app folder"))  # for x64compatible
