@@ -1,6 +1,7 @@
-"""The Windows installer (#83): its Inno Setup script, the workflows that build and release it, and the README.
+"""The Windows installer (#83) and the Ubuntu package (#84): their checked-in files, the workflows that build and
+release them, and the README.
 
-These read the checked-in files. build.yml's run on a pull request is what builds, installs and starts the installer."""
+These read the checked-in files. build.yml's run on a pull request is what builds, installs and starts them."""
 import contextlib
 import io
 import re
@@ -100,6 +101,46 @@ class InstallerScriptTest(unittest.TestCase):
         self.assertLess(message, code.find("else if ComparePackedVersion"))  # refused before versions are compared
 
 
+class DebPackageTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.control = read("packaging/deb/control")
+        cls.fields = dict(re.findall(r"^([\w-]+): (.*)$", cls.control, re.M))  # a long description's lines start with a space
+
+    def test_its_files_are_the_control_file_and_the_desktop_entry_and_no_maintainer_scripts(self):
+        self.assertEqual(sorted(path.name for path in (ROOT / "packaging" / "deb").iterdir()), ["control", "mtg-sim.desktop"])
+
+    def test_one_package_name_in_every_version_for_amd64(self):
+        self.assertEqual(self.fields["Package"], "mtg-sim")  # never change it: apt upgrades the installed app by it
+        self.assertEqual(self.fields["Architecture"], "amd64")
+        self.assertEqual(self.fields["Version"], "@VERSION@")  # build.yml puts the version in pyproject.toml there
+
+    def test_it_names_the_project_and_its_repo_and_no_person(self):
+        # a mailbox, as dpkg expects, and GitHub's noreply address rather than a person's
+        self.assertRegex(self.fields["Maintainer"], r"^mtg_sim project <[\w.+-]+@users\.noreply\.github\.com>$")
+        self.assertNotIn("http", self.fields["Maintainer"])
+        self.assertEqual(self.fields["Homepage"], "https://github.com/DaHokeyPokey/mtg_sim")
+
+    def test_it_depends_on_the_libraries_ci_installs_for_qt_and_the_two_qt_needs_on_x11(self):
+        ci = re.search(r"apt-get install -y --no-install-recommends (.*)\n", read(".github/workflows/ci.yml"))[1].split()
+        self.assertEqual(self.fields["Depends"].split(", "), [*ci, "libxcb-cursor0", "libxkbcommon-x11-0"])
+
+    def test_its_description_says_java_and_forge_are_not_in_it(self):
+        description = self.control.split("\nDescription: ", 1)[1]
+        self.assertRegex(description, r"^[^\n]+\n( [^\n]+\n)+$")  # a summary line, then the long description
+        self.assertIn("Java 17", description)
+        self.assertIn("Forge", description)
+
+    def test_the_desktop_entry_starts_the_command_from_the_app_menu(self):
+        self.assertIn('self.setWindowTitle("Sealed deck sim")', read("desktop/window.py"))
+        [group, *lines] = read("packaging/deb/mtg-sim.desktop").splitlines()
+        self.assertEqual(group, "[Desktop Entry]")
+        self.assertEqual(dict(line.split("=", 1) for line in lines),
+                         {"Type": "Application", "Name": "Sealed deck sim", "Exec": "mtg-sim",
+                          "Icon": "applications-games",  # every icon theme has it; the app has no icon of its own yet
+                          "Terminal": "false", "Categories": "Game;CardGame;"})
+
+
 class BuildWorkflowTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -119,8 +160,9 @@ class BuildWorkflowTest(unittest.TestCase):
     def test_every_action_is_pinned(self):
         assert_actions_pinned(self, self.workflow)
 
-    def test_the_version_passed_to_iscc_is_the_one_in_pyproject_toml(self):
-        step = self.step("Build the installer")
+    def test_the_version_passed_to_iscc_and_dpkg_deb_is_the_one_in_pyproject_toml(self):
+        step = self.step("The version in pyproject.toml")
+        self.assertNotIn("if:", step)  # on both systems
         code = textwrap.dedent(re.search(r"version=\$\(python - <<'EOF'\n(.*?\n) *EOF\n", step, re.S)[1])
         printed = io.StringIO()
         with contextlib.chdir(ROOT), contextlib.redirect_stdout(printed):
@@ -128,7 +170,10 @@ class BuildWorkflowTest(unittest.TestCase):
         with open(ROOT / "pyproject.toml", "rb") as file:
             self.assertEqual(printed.getvalue(), tomllib.load(file)["project"]["version"])
         self.assertIn('echo "VERSION=$version" >> "$GITHUB_ENV"', step)
-        self.assertIn('\n          iscc /DAppVersion="$version" ' + r"'packaging\mtg_sim.iss'", step)
+        self.assertIn('\n          iscc /DAppVersion="$VERSION" ' + r"'packaging\mtg_sim.iss'", self.step("Build the installer"))
+        self.assertIn('\n          for version in "$VERSION" 0.0.0; do', self.step("Build the .deb"))
+        for name in "Build the installer", "Build the .deb":
+            self.assertLess(self.steps.index(step), self.steps.index(self.step(name)), name)
 
     def assert_in_order(self, step, *parts):
         for part in parts:
@@ -186,6 +231,48 @@ class BuildWorkflowTest(unittest.TestCase):
         self.assertIn("path: dist/mtg-sim-${{ env.VERSION }}-setup.exe\n", keep)
         self.assertIn("if-no-files-found: error", keep)
 
+    def test_the_ubuntu_job_installs_upgrades_and_removes_the_deb(self):
+        names = ["Build the .deb", "Install the older .deb first",
+                 "Upgrade the .deb to this version, and the installed app starts and ends by itself, offscreen",
+                 "Removing the .deb removes the app and leaves the user's settings", "Keep the .deb for release.yml"]
+        order = [self.steps.index(self.step(name)) for name in names]
+        self.assertEqual(order, sorted(order))
+        self.assertLess(self.steps.index(self.step("The built app starts and ends by itself, offscreen")), order[0])
+        for name in names:
+            self.assertIn("if: runner.os == 'Linux'\n", self.step(name), name)
+
+        build = self.step(names[0])
+        self.assert_in_order(build, 'for version in "$VERSION" 0.0.0; do',  # and an older one, to upgrade from
+                             'root="build/deb/$version"',
+                             'mkdir -p "$root/DEBIAN" "$root/opt" "$root/usr/bin" "$root/usr/share/applications"',
+                             'sed "s/@VERSION@/$version/" packaging/deb/control > "$root/DEBIAN/control"',
+                             'cp -a dist/mtg_sim "$root/opt/mtg-sim"',
+                             'ln -s /opt/mtg-sim/mtg_sim "$root/usr/bin/mtg-sim"',
+                             'cp packaging/deb/mtg-sim.desktop "$root/usr/share/applications/"',
+                             'dpkg-deb --root-owner-group --build "$root" "dist/mtg-sim_${version}_amd64.deb"')
+        self.assertEqual(build.count("$root/DEBIAN"), 2)  # it holds only the control file: no maintainer scripts
+
+        settings = "~/.config/mtg_sim/mtg_sim.conf"  # where QSettings("mtg_sim", "mtg_sim") keeps them on Linux
+
+        def installed(version):
+            return f"""test "$(dpkg-query -W -f='${{Version}}' mtg-sim)" = {version}"""
+
+        self.assert_in_order(self.step(names[1]), "mkdir -p ~/.config/mtg_sim\n",
+                             rf"printf '[General]\nci-planted=kept\n' > {settings}",  # a setting of the user's
+                             "sudo apt-get install -y ./dist/mtg-sim_0.0.0_amd64.deb\n", installed("0.0.0"))
+        self.assert_in_order(self.step(names[2]), 'sudo apt-get install -y "./dist/mtg-sim_${VERSION}_amd64.deb"\n',
+                             installed('"$VERSION"'), 'test "$(command -v mtg-sim)" = /usr/bin/mtg-sim\n',
+                             "test -f /usr/share/applications/mtg-sim.desktop\n", "timeout 120 mtg-sim --self-test")
+        self.assert_in_order(self.step(names[3]), "sudo apt-get remove -y mtg-sim\n", "test ! -e /opt/mtg-sim\n",
+                             "test ! -L /usr/bin/mtg-sim\n", "test ! -e /usr/share/applications/mtg-sim.desktop\n",
+                             f"grep -Fx ci-planted=kept {settings}")
+
+        keep = self.step(names[4])
+        self.assertIn("uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2", keep)
+        self.assertIn("name: deb\n", keep)
+        self.assertIn("path: dist/mtg-sim_${{ env.VERSION }}_amd64.deb\n", keep)  # not the 0.0.0 one
+        self.assertIn("if-no-files-found: error", keep)
+
 
 class ReleaseWorkflowTest(unittest.TestCase):
     @classmethod
@@ -193,16 +280,18 @@ class ReleaseWorkflowTest(unittest.TestCase):
         cls.workflow = read(".github/workflows/release.yml")
         cls.jobs = jobs(cls.workflow)
 
-    def test_the_installer_is_built_from_the_tag_after_the_tag_check_then_attached(self):
+    def test_the_installer_and_the_deb_are_built_from_the_tag_after_the_tag_check_then_attached(self):
         self.assertEqual(list(self.jobs), ["check", "build", "release"])
         self.assertIn("Check the tag matches the version in pyproject.toml", self.jobs["check"])
         self.assertIn("needs: check\n", self.jobs["build"])
         self.assertIn("uses: ./.github/workflows/build.yml\n", self.jobs["build"])
         release = self.jobs["release"]
         self.assertIn("needs: build\n", release)
-        self.assertIn("uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2", release)
-        self.assertIn("name: installer\n", release)
-        self.assertRegex(release, r'gh release create "\$TAG" .*"installer/mtg-sim-\$\{TAG#v\}-setup\.exe"\n')
+        downloads = re.findall(r"uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8\.0\.2\n"
+                               r"        with:\n          name: ([\w-]+)\n          path: ([\w-]+)\n", release)
+        self.assertEqual(downloads, [("installer", "installer"), ("deb", "deb")])
+        self.assertRegex(release, r'gh release create "\$TAG" .*"installer/mtg-sim-\$\{TAG#v\}-setup\.exe" '
+                                  r'"deb/mtg-sim_\$\{TAG#v\}_amd64\.deb"\n')
 
     def test_only_the_job_that_uploads_can_write(self):
         self.assertIn("\npermissions: {}\n", self.workflow)
@@ -231,11 +320,47 @@ class ReadmeTest(unittest.TestCase):
         self.assertNotIn("files", sentence)
         self.assertIn("still has its value", sentence)
 
+    def test_the_ubuntu_install_section_covers_the_versions_apt_java_and_forge(self):
+        install = heading(self.readme, "Install on Ubuntu")
+        for words in ("`mtg-sim_X.Y.Z_amd64.deb`", "Ubuntu 26.04", "`ubuntu-latest`", "\nsudo apt install ./mtg-sim_X.Y.Z_amd64.deb\n",
+                      "`/opt/mtg-sim`", "`mtg-sim`", "Java 17", "Forge", "`ANTHROPIC_API_KEY`", "`sudo apt remove mtg-sim`"):
+            self.assertIn(words, install)
+
+    def test_no_line_says_to_keep_the_api_key_in_a_startup_file_or_an_account_variable(self):
+        for line in self.readme.splitlines():
+            if "ANTHROPIC_API_KEY" in line:
+                for words in (".profile", ".bashrc", ".zshrc", "environment.d", "/etc/environment",
+                              "Edit environment variables", "setx", "SetEnvironmentVariable"):
+                    self.assertNotIn(words, line)
+
+    def test_a_menu_launch_sees_only_the_sessions_environment_so_the_key_comes_from_a_terminal_launch(self):
+        for title, menu, environment, terminal, command in (
+                ("Install on Windows", "the Start menu", "your user account's", "a PowerShell terminal",
+                 r'`& "$env:LOCALAPPDATA\Programs\Sealed deck sim\mtg_sim.exe"`'),
+                ("Install on Ubuntu", "the app menu", "your desktop session's", "a terminal", "`mtg-sim`")):
+            install = heading(self.readme, title)
+            self.assertIn(f"Started from {menu}, it sees only {environment} environment, not a variable set in a terminal.",
+                          install, title)
+            self.assertIn(f"start it from {terminal} where `ANTHROPIC_API_KEY` is set, as in [Run it](#run-it): {command}.",
+                          install, title)
+            # the terminal's later commands get the key too, so it isn't for one launch
+            self.assertIn("The variable stays available to later commands in that terminal until you clear it or close the "
+                          "terminal.", install, title)
+            self.assertIn("A secret manager can supply the key to the app alone instead.", install, title)
+            for words in "one launch", "single launch":
+                self.assertNotIn(words, install, title)
+
+    def test_the_ci_section_claims_only_what_the_removal_check_proves(self):
+        [sentence] = [s for s in heading(self.readme, "Continuous integration").split(". ") if "removes the package" in s]
+        for words in "`/opt/mtg-sim`", "`mtg-sim` command", "menu entry", "still has its value":
+            self.assertIn(words, sentence)
+
     def test_building_the_installer_names_the_inno_setup_version_it_needs(self):
         self.assertIn("Inno Setup 6.3 or later", heading(self.readme, "Build the app folder"))  # for x64compatible
 
-    def test_the_release_checklist_says_to_check_the_installer(self):
-        self.assertRegex(heading(self.readme, "Releases"), r"\n\d\. Check the release on GitHub\..*`mtg-sim-X\.Y\.Z-setup\.exe`")
+    def test_the_release_checklist_says_to_check_the_installer_and_the_deb(self):
+        checks = heading(self.readme, "Releases")
+        self.assertRegex(checks, r"\n\d\. Check the release on GitHub\..*`mtg-sim-X\.Y\.Z-setup\.exe`.*`mtg-sim_X\.Y\.Z_amd64\.deb`")
 
 
 if __name__ == "__main__":

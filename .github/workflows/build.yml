@@ -9,7 +9,7 @@ on:
       - "uv.lock"
       - ".github/workflows/build.yml"
   workflow_dispatch:
-  workflow_call: # release.yml builds the installer for the tag with this workflow
+  workflow_call: # release.yml builds the installer and the .deb for the tag with this workflow
 
 permissions:
   contents: read
@@ -58,11 +58,8 @@ jobs:
         run: ls dist/mtg_sim/_internal/desktop/fonts/{Cinzel,CormorantGaramond}{.ttf,-OFL.txt}
       - name: The built app starts and ends by itself, offscreen
         run: timeout 120 dist/mtg_sim/mtg_sim --self-test
-      - name: Build the installer
-        if: runner.os == 'Windows'
+      - name: The version in pyproject.toml
         run: |
-          PATH="$PATH:/c/Program Files (x86)/Inno Setup 6" # where Inno Setup goes, if it isn't on the PATH
-          command -v iscc || choco install innosetup --version 6.4.3 --no-progress -y # if the runner image lacks it
           version=$(python - <<'EOF'
           import tomllib
           with open("pyproject.toml", "rb") as f:
@@ -70,7 +67,12 @@ jobs:
           EOF
           )
           echo "VERSION=$version" >> "$GITHUB_ENV"
-          iscc /DAppVersion="$version" 'packaging\mtg_sim.iss'
+      - name: Build the installer
+        if: runner.os == 'Windows'
+        run: |
+          PATH="$PATH:/c/Program Files (x86)/Inno Setup 6" # where Inno Setup goes, if it isn't on the PATH
+          command -v iscc || choco install innosetup --version 6.4.3 --no-progress -y # if the runner image lacks it
+          iscc /DAppVersion="$VERSION" 'packaging\mtg_sim.iss'
           iscc /DAppVersion=0.0.0 'packaging\mtg_sim.iss' # an older one, for the check that it's refused
       - name: Install the older setup first
         if: runner.os == 'Windows'
@@ -146,4 +148,46 @@ jobs:
         with:
           name: installer
           path: dist/mtg-sim-${{ env.VERSION }}-setup.exe
+          if-no-files-found: error
+      - name: Build the .deb
+        if: runner.os == 'Linux'
+        run: |
+          for version in "$VERSION" 0.0.0; do # and an older one, to upgrade from
+            root="build/deb/$version"
+            mkdir -p "$root/DEBIAN" "$root/opt" "$root/usr/bin" "$root/usr/share/applications"
+            sed "s/@VERSION@/$version/" packaging/deb/control > "$root/DEBIAN/control"
+            cp -a dist/mtg_sim "$root/opt/mtg-sim"
+            ln -s /opt/mtg-sim/mtg_sim "$root/usr/bin/mtg-sim"
+            cp packaging/deb/mtg-sim.desktop "$root/usr/share/applications/"
+            dpkg-deb --root-owner-group --build "$root" "dist/mtg-sim_${version}_amd64.deb"
+          done
+      - name: Install the older .deb first
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p ~/.config/mtg_sim
+          printf '[General]\nci-planted=kept\n' > ~/.config/mtg_sim/mtg_sim.conf # a setting of the user's, which stays to the end
+          sudo apt-get install -y ./dist/mtg-sim_0.0.0_amd64.deb
+          test "$(dpkg-query -W -f='${Version}' mtg-sim)" = 0.0.0
+      - name: Upgrade the .deb to this version, and the installed app starts and ends by itself, offscreen
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y "./dist/mtg-sim_${VERSION}_amd64.deb"
+          test "$(dpkg-query -W -f='${Version}' mtg-sim)" = "$VERSION"
+          test "$(command -v mtg-sim)" = /usr/bin/mtg-sim
+          test -f /usr/share/applications/mtg-sim.desktop
+          timeout 120 mtg-sim --self-test
+      - name: Removing the .deb removes the app and leaves the user's settings
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get remove -y mtg-sim
+          test ! -e /opt/mtg-sim
+          test ! -L /usr/bin/mtg-sim
+          test ! -e /usr/share/applications/mtg-sim.desktop
+          grep -Fx ci-planted=kept ~/.config/mtg_sim/mtg_sim.conf
+      - name: Keep the .deb for release.yml
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deb
+          path: dist/mtg-sim_${{ env.VERSION }}_amd64.deb
           if-no-files-found: error
