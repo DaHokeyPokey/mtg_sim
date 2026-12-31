@@ -334,15 +334,21 @@ class ReadmeTest(unittest.TestCase):
                     self.assertNotIn(words, line)
 
     def test_a_menu_launch_sees_only_the_sessions_environment_so_the_key_comes_from_a_terminal_launch(self):
-        for title, menu, environment, command in (
-                ("Install on Windows", "the Start menu", "your user account's",
-                 r'from there: `& "$env:LOCALAPPDATA\Programs\Sealed deck sim\mtg_sim.exe"`.'),
-                ("Install on Ubuntu", "the app menu", "your desktop session's", "from there with `mtg-sim`.")):
+        for title, menu, environment, terminal, command in (
+                ("Install on Windows", "the Start menu", "your user account's", "a PowerShell terminal",
+                 r'`& "$env:LOCALAPPDATA\Programs\Sealed deck sim\mtg_sim.exe"`'),
+                ("Install on Ubuntu", "the app menu", "your desktop session's", "a terminal", "`mtg-sim`")):
             install = heading(self.readme, title)
             self.assertIn(f"Started from {menu}, it sees only {environment} environment, not a variable set in a terminal.",
                           install, title)
-            self.assertIn("set `ANTHROPIC_API_KEY` in", install, title)
-            self.assertIn(f"as in [Run it](#run-it), then start the app {command}", install, title)
+            self.assertIn(f"start it from {terminal} where `ANTHROPIC_API_KEY` is set, as in [Run it](#run-it): {command}.",
+                          install, title)
+            # the terminal's later commands get the key too, so it isn't for one launch
+            self.assertIn("The variable stays available to later commands in that terminal until you clear it or close the "
+                          "terminal.", install, title)
+            self.assertIn("A secret manager can supply the key to the app alone instead.", install, title)
+            for words in "one launch", "single launch":
+                self.assertNotIn(words, install, title)
 
     def test_the_ci_section_claims_only_what_the_removal_check_proves(self):
         [sentence] = [s for s in heading(self.readme, "Continuous integration").split(". ") if "removes the package" in s]
