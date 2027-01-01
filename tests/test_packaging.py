@@ -157,6 +157,7 @@ class AppIconTest(unittest.TestCase):
     tests/test_desktop_look.py checks the PNG itself."""
 
     def test_the_icon_and_the_ico_drawn_from_it_are_all_rights_reserved_and_the_app_does_not_carry_the_notice(self):
+        self.assertTrue((ROOT / "desktop" / "mtg-sim.png").is_file())  # tests/test_desktop_look.py decodes it
         notice = read("desktop/mtg-sim-LICENSE.txt")  # named like the fonts' *-OFL.txt
         for words in "desktop/mtg-sim.png", "the PSL icon", "dist/mtg_sim.ico", "every image drawn from it", \
                 "Copyright 2027 DaHokeyPokey. All rights reserved. Distributed only with this app.":
