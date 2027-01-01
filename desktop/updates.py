@@ -47,8 +47,13 @@ class Release:
 
 
 def app_version():
+    """The app's version from pyproject.toml. Raises SimError when it isn't three numbers, X.Y.Z."""
     with open(PYPROJECT, "rb") as file:
-        return tomllib.load(file)["project"]["version"]
+        version = tomllib.load(file)["project"]["version"]
+    if not (isinstance(version, str) and TAG.fullmatch(f"v{version}")):
+        raise SimError(f"The app's version in {PYPROJECT} is {version!r}, not three numbers (X.Y.Z), so the app can't "
+                       "compare it with GitHub's releases.")
+    return version
 
 
 def asset_name(version):
