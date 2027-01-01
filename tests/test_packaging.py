@@ -401,8 +401,8 @@ class ReadmeTest(unittest.TestCase):
     def test_the_app_folder_holds_pyproject_toml_for_the_version_and_the_self_test_reads_it(self):
         folder = heading(self.readme, "Build the app folder")
         self.assertIn("the fonts with their licenses, and `pyproject.toml` for the app's version", folder)
-        self.assertIn("ends with code 0, or with 1 if the fonts didn't load or the app's version couldn't be read from "
-                      "that `pyproject.toml`.", folder)
+        self.assertIn("ends with code 0, or with 1 if the fonts didn't load, or if the app's version couldn't be read "
+                      "from that `pyproject.toml` or isn't three numbers, X.Y.Z.", folder)
 
 
 if __name__ == "__main__":

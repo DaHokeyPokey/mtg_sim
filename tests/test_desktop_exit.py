@@ -132,9 +132,10 @@ class SelfTestTest(unittest.TestCase):
                 with self.subTest(version=toml):
                     path.write_text(f"[project]\nversion = {toml}\n", encoding="utf-8")
                     done = self.self_test("-c", VERSION_FROM, str(path))
-                    self.assertEqual(done.returncode, 1)
-                    self.assertIn(f"The app's version in {path} is {found}, not three numbers (X.Y.Z), so the app "
-                                  "can't compare it with GitHub's releases.", done.stderr)
+                    # exactly the message: an uncaught SimError would end with 1 too, in a traceback
+                    self.assertEqual((done.returncode, errors(done.stderr).strip()),
+                                     (1, f"The app's version in {path} is {found}, not three numbers (X.Y.Z), so the "
+                                         "app can't compare it with GitHub's releases."))
 
 
 if __name__ == "__main__":
