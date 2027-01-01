@@ -21,7 +21,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from desktop import look
 from desktop.window import MainWindow
 
-def build(mine, opp, out_dir, model, notes, progress, stop_on_unknown):
+def build(mine, opp, out_dir, model, notes, progress, stop_on_unknown, api_key):
     while True:
         progress("building", None)
         time.sleep(float(sys.argv[2]))

@@ -10,7 +10,7 @@ import re
 import time
 
 import sealed_sim
-from desktop import matchups
+from desktop import keystore, matchups
 from sealed_sim import SimError
 
 if os.name == "nt":
@@ -23,10 +23,13 @@ CHANGED = "Something else moved or changed this matchup's chat.json, for example
 
 
 def without_key(text):
-    """Text without the API key, should it have been pasted in somewhere. All text that gets into the chat comes through
-    here: questions, replies, errors, and what the matchup's files say."""
-    key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
-    return text.replace(key, "[removed]") if key else text
+    """Text without the API keys, ANTHROPIC_API_KEY's and the one from Settings, should one have been pasted in
+    somewhere. All text that gets into the chat comes through here: questions, replies, errors, and what the matchup's
+    files say."""
+    keys = {os.environ.get("ANTHROPIC_API_KEY", "").strip(), keystore.entered} - {""}
+    for key in sorted(keys, key=len, reverse=True):  # the longer first: it can hold the other one
+        text = text.replace(key, "[removed]")
+    return text
 
 
 def read_chat(path):
@@ -113,9 +116,9 @@ def ask(path, messages, saved, model, progress):
     fails, or a file can't be read, nothing is sent. The reply is saved here too, so it's kept even if nobody looks at
     the chat anymore."""
     try:
-        api_key = os.environ.get("ANTHROPIC_API_KEY")
+        api_key = keystore.key()
         if not api_key:
-            raise SimError("ANTHROPIC_API_KEY is not set. Set it, then restart the app.")
+            raise SimError("There's no API key. Enter it in File > Settings.")
         system = system_text(path)
         save_chat(path, messages, saved)
     except (SimError, OSError) as error:

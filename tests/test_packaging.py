@@ -426,6 +426,20 @@ class ReadmeTest(unittest.TestCase):
             for words in "one launch", "single launch":
                 self.assertNotIn(words, install, title)
 
+    def test_the_install_sections_say_to_enter_the_key_in_settings_and_that_the_environments_wins(self):
+        for title, kept in (("Install on Windows", "The app keeps it in Credential Manager, for your user account on "
+                                                   "this PC, and gives it only to its requests to Claude."),
+                            ("Install on Ubuntu", "The app can't save it on Ubuntu yet, so it uses it only until you "
+                                                  "close the app.")):
+            install = heading(self.readme, title)
+            self.assertIn(f"Enter your API key in **File > Settings**. {kept} A key in `ANTHROPIC_API_KEY` still "
+                          "works, and wins over the one in Settings.", install, title)
+        settings = next(line for line in self.readme.splitlines() if line.startswith("**File > Settings**"))
+        for words in ("**Save key**", "**Remove key**", "never shown", "Credential Manager", "never in these settings",
+                      "Forge and the update installer never get"):
+            self.assertIn(words, settings)
+        self.assertNotIn("never saves it", settings)
+
     def test_the_windows_upgrade_offers_to_close_the_app_as_the_restart_manager_does(self):
         [upgrade] = [line for line in heading(self.readme, "Install on Windows").splitlines() if line.startswith("- **Upgrade**")]
         self.assertIn("It offers to close the app if it's open,", upgrade)  # CloseApplications=yes asks first, unless silent

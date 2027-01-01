@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDial
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 import sealed_sim
-from desktop import look, matchups, sim_tab, sims, updates
+from desktop import keystore, look, matchups, sim_tab, sims, updates
 from desktop.chat_panel import Chats
 from desktop.matchup_page import MatchupPage, Task, add_row, has_key, heading, key_notice
 from sealed_sim import SimError
@@ -71,7 +71,7 @@ class FormDialog(QDialog):
 
 
 class SettingsDialog(FormDialog):
-    """Edits the saved settings: OK saves them, Cancel discards the changes."""
+    """Edits the saved settings: OK saves them, Cancel discards the changes. Save key and Remove key act at once."""
 
     def __init__(self, new_settings, parent):
         super().__init__("Settings", parent)
@@ -90,13 +90,36 @@ class SettingsDialog(FormDialog):
         self.model.setCurrentText(settings.value("model", sealed_sim.DEFAULT_MODEL, str))
         add_row(self.form, "Claude &model:", self.model)
 
-        # Only whether the key is set: its value is never shown or saved.
-        self.api_key = look.plain_label("ANTHROPIC_API_KEY is set" if has_key() else
-                                        "ANTHROPIC_API_KEY is not set. Set it, then restart the app.", "secondary")
-        add_row(self.form, "API key:", self.api_key)
+        # A key is never shown: the field only takes a new one, in dots, and is emptied once it's used.
+        self.new_key = QLineEdit(echoMode=QLineEdit.EchoMode.Password,
+                                 placeholderText="Paste a key from the Claude Console")
+        self.save_key, self.remove_key = QPushButton("Save key"), QPushButton("Remove key")
+        self.save_key.clicked.connect(lambda: self.change_key(keystore.save, self.new_key.text()))
+        self.remove_key.clicked.connect(lambda: self.change_key(keystore.remove))
+        line = QHBoxLayout(spacing=8)
+        for widget in (self.new_key, self.save_key, self.remove_key):
+            line.addWidget(widget)
+        self.api_key = look.plain_label(keystore.status(), "secondary")
+        add_row(self.form, "Claude API &key:", self.new_key, line).addWidget(self.api_key)
         self.finish()
 
+    def change_key(self, change, *key):
+        """Save or remove the key now. Returns whether that worked; if not, the error says why."""
+        self.new_key.clear()
+        try:
+            change(*key)
+            problem = ""
+        except SimError as error:
+            problem = str(error)
+        self.api_key.setText(keystore.status())
+        self.error.show_error(problem)
+        if not problem:
+            look.announce(self.api_key, self.api_key.text())
+        return not problem
+
     def accept(self):
+        if self.new_key.text() and not self.change_key(keystore.save, self.new_key.text()):
+            return  # a typed key that wasn't saved yet goes with OK too
         settings = self.new_settings()  # a new one for each try: a QSettings never forgets its first error
         values = {"forge_jar": typed_path(self.forge_jar.text()),
                   "matchup_folder": typed_path(self.matchup_folder.text()),
@@ -392,7 +415,10 @@ class MainWindow(QMainWindow):
         return folder and str(Path(folder).absolute())
 
     def open_settings(self):
+        had_key = has_key()
         dialog = SettingsDialog(self.new_settings, self)
+        # Its page then has Build again, the chat and the notices as they are with the key or without it.
+        dialog.finished.connect(lambda: self.page and has_key() != had_key and self.open_matchup(self.page.path))
         dialog.accepted.connect(lambda: self.list.refresh(self.matchup_folder()))
         dialog.accepted.connect(lambda: self.page and self.page.tests and self.page.tests.look_up())
         dialog.open()

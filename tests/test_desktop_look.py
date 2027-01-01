@@ -381,8 +381,9 @@ class LookTest(unittest.TestCase):
     def test_fields_and_buttons_are_36_pixels_tall(self):
         self.open_window()
         dialog = self.open_dialog()
-        controls = [dialog.forge_jar, dialog.matchup_folder, dialog.model, *dialog.findChildren(QPushButton)]
-        self.assertEqual([control.height() for control in controls], [36] * 7)
+        controls = [dialog.forge_jar, dialog.matchup_folder, dialog.model, dialog.new_key,
+                    *dialog.findChildren(QPushButton)]
+        self.assertEqual([control.height() for control in controls], [36] * 10)
 
     def test_keyboard_focus_is_visible_on_every_control(self):
         combo, main, tabs, back = QComboBox(), QPushButton("OK"), QTabWidget(), QPushButton("‹")
@@ -433,7 +434,8 @@ class LookTest(unittest.TestCase):
     def test_tab_moves_through_the_dialog_in_reading_order(self):
         dialog = self.open_dialog()
         expected = [dialog.forge_jar, dialog.forge_jar_browse, dialog.matchup_folder, dialog.matchup_folder_browse,
-                    dialog.model, *dialog.findChild(QDialogButtonBox).buttons()]
+                    dialog.model, dialog.new_key, dialog.save_key, dialog.remove_key,
+                    *dialog.findChild(QDialogButtonBox).buttons()]
         dialog.forge_jar.setFocus()
         visited = []
         for _ in expected:

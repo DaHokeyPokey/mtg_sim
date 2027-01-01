@@ -199,14 +199,20 @@ class StatesTest(ChatTest):
         self.open_chat(QUESTION, REPLY, NEXT)
         self.assertEqual(self.shown(), [QUESTION["text"], "Claude", "It's cheap removal.", NEXT["text"], "No reply",
                                         "Try again"])
-        self.assertIn("ANTHROPIC_API_KEY is not set\nChatting needs it. Set it, then restart the app.",
-                      screens.texts(self.chat))
+        self.assertIn("No API key\nChatting needs it. Enter it in File > Settings.", screens.texts(self.chat))
         self.assertEqual([widget.isEnabled() for widget in (self.chat.question, self.chat.send_button, self.button())],
                          [False] * 3)
 
     def test_with_the_key_there_is_no_notice(self):
         self.open_chat()
-        self.assertFalse(any("ANTHROPIC_API_KEY" in text for text in screens.texts(self.window)))
+        self.assertFalse(any("No API key" in text for text in screens.texts(self.window)))
+
+    def test_with_the_key_from_settings_the_chat_is_on(self):
+        self.without_key()
+        screens.keystore.entered = screens.SETTINGS_KEY
+        self.open_chat()
+        self.assertFalse(any("No API key" in text for text in screens.texts(self.window)))
+        self.assertTrue(self.chat.question.isEnabled())
 
 
 class TalkTest(ChatTest):

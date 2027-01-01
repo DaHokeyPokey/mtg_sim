@@ -18,11 +18,12 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import sealed_sim  # noqa: E402
-from desktop import chats, matchups  # noqa: E402
+from desktop import chats, keystore, matchups  # noqa: E402
 from sealed_sim import SimError  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE_KEY = "sk-ant-fake-key-for-tests"
+SETTINGS_KEY = f"{FAKE_KEY}-from-settings"  # starts with the other one: whichever is taken out first, none of it stays
 CHANGED = "Something else moved or changed this matchup's chat.json, for example another window of the app."
 QUESTION = {"role": "user", "text": "Why is Pacifism in?"}
 REPLY = {"role": "assistant", "text": "It's **cheap** removal."}
@@ -90,7 +91,8 @@ class ChatsTest(unittest.TestCase):
         for p in (mock.patch.object(sealed_sim, "http_json", self.http_json),
                   mock.patch.object(sealed_sim, "time", mock.Mock()),  # its sleeps
                   mock.patch.object(sys, "stdout", io.StringIO()),
-                  mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": FAKE_KEY})):
+                  mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": FAKE_KEY}),
+                  mock.patch.object(keystore, "entered", "")):  # none from Settings
             p.start()
             self.addCleanup(p.stop)
 
@@ -478,9 +480,23 @@ class AskTest(ChatsTest):
     def test_without_the_key_nothing_is_saved_or_sent(self):
         os.environ.pop("ANTHROPIC_API_KEY")  # setUp's patch puts the environment back
         before = self.files()
-        self.assertEqual(self.ask(QUESTION), (None, "Nothing was sent to Claude. ANTHROPIC_API_KEY is not set. Set it, "
-                                                    "then restart the app."))
+        self.assertEqual(self.ask(QUESTION), (None, "Nothing was sent to Claude. There's no API key. Enter it in "
+                                                    "File > Settings."))
         self.assertEqual((self.files(), self.requests), (before, []))
+
+    def test_the_key_from_settings_is_sent_without_the_environments(self):
+        os.environ.pop("ANTHROPIC_API_KEY")  # setUp's patch puts the environment back
+        keystore.entered = SETTINGS_KEY
+        question = {"role": "user", "text": chats.clean_question(f"Is {SETTINGS_KEY} my key?")}  # as the app asks it
+        self.assertEqual(self.ask(question), (REPLY["text"], ""))
+        (_, body, headers), = self.requests
+        self.assertEqual((SETTINGS_KEY in json.dumps(body), headers["x-api-key"]), (False, SETTINGS_KEY))
+        self.assertEqual(chats.read_chat(self.path)[0]["text"], "Is [removed] my key?")
+
+    def test_the_environments_key_and_the_one_from_settings_are_both_taken_out(self):
+        keystore.entered = SETTINGS_KEY
+        for order in ((FAKE_KEY, SETTINGS_KEY), (SETTINGS_KEY, FAKE_KEY)):
+            self.assertEqual(chats.clean_question(" and ".join(order)), "[removed] and [removed]")
 
     def test_a_key_typed_into_a_question_is_taken_out(self):
         self.assertEqual(chats.clean_question(f" Is {FAKE_KEY} my key?\n\nNo?\n"), "Is [removed] my key?\n\nNo?")

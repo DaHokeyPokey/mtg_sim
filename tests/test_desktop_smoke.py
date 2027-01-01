@@ -15,7 +15,7 @@ try:
     from PySide6.QtCore import QObject, QSettings
     from PySide6.QtGui import QAccessible
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QDialogButtonBox, QLabel, QMenu
+    from PySide6.QtWidgets import QApplication, QDialogButtonBox, QLabel, QLineEdit, QMenu
 except ModuleNotFoundError as exc:
     if exc.name != "PySide6":  # a broken install must fail, not skip
         raise
@@ -24,7 +24,7 @@ except ModuleNotFoundError as exc:
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import sealed_sim  # noqa: E402
-from desktop import window as desktop_window  # noqa: E402
+from desktop import keystore, window as desktop_window  # noqa: E402
 
 FAKE_KEY = "sk-ant-fake-key-for-tests"
 OK, CANCEL = QDialogButtonBox.StandardButton.Ok, QDialogButtonBox.StandardButton.Cancel
@@ -49,6 +49,11 @@ class DesktopTest(unittest.TestCase):
         self.dir = Path(tmp.name)
         self.ini = self.dir / "settings.ini"
         self.settings_class = QSettings
+        self.store = mock.Mock(**{"read.return_value": ""})  # never the real Credential Manager or keyring
+        for p in (mock.patch.object(keystore, "store", self.store), mock.patch.object(keystore, "entered", ""),
+                  mock.patch.object(keystore, "note", "")):
+            p.start()
+            self.addCleanup(p.stop)
         self.open_window()
 
     def saved(self):
@@ -105,7 +110,7 @@ class DesktopTest(unittest.TestCase):
     def test_each_field_has_a_label(self):
         dialog = self.open_dialog()
         labelled = [label.buddy() for label in dialog.findChildren(QLabel)]
-        for field in (dialog.forge_jar, dialog.matchup_folder, dialog.model):
+        for field in (dialog.forge_jar, dialog.matchup_folder, dialog.model, dialog.new_key):
             self.assertIn(field, labelled)
 
     def test_ok_saves_and_a_new_window_has_the_saved_settings(self):
@@ -234,16 +239,21 @@ class DesktopTest(unittest.TestCase):
             dialog.matchup_folder_browse.click()
         self.assertEqual([dialog.forge_jar.text(), dialog.matchup_folder.text()], ["C:/a/forge.jar", "C:/matchups"])
 
-    def test_the_api_key_is_never_shown_or_saved(self):
+    def assert_not_shown(self, key):
+        for obj in [self.window, *self.window.findChildren(QObject)]:  # the dialog is the window's child
+            meta = obj.metaObject()
+            for i in range(meta.propertyCount()):
+                name = meta.property(i).name()
+                self.assertNotIn(key, str(obj.property(name)), f"{meta.className()}.{name}")
+
+    def test_the_environments_api_key_is_never_shown_or_saved_and_wins(self):
+        keystore.entered = "sk-ant-fake-key-from-settings"
         with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": FAKE_KEY}):
             self.open_window()
             dialog = self.open_dialog()
-            self.assertEqual(dialog.api_key.text(), "ANTHROPIC_API_KEY is set")
-            for obj in [self.window, *self.window.findChildren(QObject)]:  # the dialog is the window's child
-                meta = obj.metaObject()
-                for i in range(meta.propertyCount()):
-                    name = meta.property(i).name()
-                    self.assertNotIn(FAKE_KEY, str(obj.property(name)), f"{meta.className()}.{name}")
+            self.assertEqual(dialog.api_key.text(),
+                             "ANTHROPIC_API_KEY is set, so the app uses that key, not one saved here.")
+            self.assert_not_shown(FAKE_KEY)
             self.press(dialog, OK)
         self.assertNotIn(FAKE_KEY, self.ini.read_text(encoding="utf-8"))
         self.assertEqual(sorted(self.saved().allKeys()), ["forge_jar", "matchup_folder", "model"])
@@ -251,7 +261,69 @@ class DesktopTest(unittest.TestCase):
     def test_a_missing_api_key_is_reported(self):
         with mock.patch.dict(os.environ):
             os.environ.pop("ANTHROPIC_API_KEY", None)
-            self.assertIn("ANTHROPIC_API_KEY is not set", self.open_dialog().api_key.text())
+            self.assertEqual(self.open_dialog().api_key.text(), "No key is saved.")
+
+    def without_environment_key(self):
+        environment = mock.patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("ANTHROPIC_API_KEY", None)
+
+    def test_a_key_saved_in_settings_is_never_shown_and_remove_deletes_it(self):
+        self.without_environment_key()
+        dialog = self.open_dialog()
+        self.assertEqual(dialog.new_key.echoMode(), QLineEdit.EchoMode.Password)  # dots
+        self.assertEqual(dialog.api_key.text(), "No key is saved.")
+        dialog.new_key.setText(f"  {FAKE_KEY} ")
+        with mock.patch.object(QAccessible, "updateAccessibility") as announce:
+            dialog.save_key.click()
+        self.store.write.assert_called_once_with(FAKE_KEY)
+        self.assertEqual((dialog.new_key.text(), dialog.api_key.text()), ("", "A key is saved."))
+        self.assertEqual(announce.call_args.args[0].message(), "A key is saved.")
+        self.assertFalse(dialog.error.isVisible())
+        self.assert_not_shown(FAKE_KEY)
+        self.press(dialog, OK)
+        self.assertNotIn(FAKE_KEY, self.ini.read_text(encoding="utf-8"))
+        self.assertNotIn(FAKE_KEY, os.environ.values())  # Forge and the update installer get the app's environment
+        self.assertEqual(keystore.key(), FAKE_KEY)
+        dialog = self.open_dialog()
+        self.assertEqual((dialog.new_key.text(), dialog.api_key.text()), ("", "A key is saved."))
+        dialog.remove_key.click()
+        self.store.delete.assert_called_once_with()
+        self.assertEqual((dialog.api_key.text(), keystore.key()), ("No key is saved.", ""))
+
+    def test_ok_saves_a_key_that_was_typed_but_not_saved(self):
+        self.without_environment_key()
+        dialog = self.open_dialog()
+        dialog.new_key.setText(FAKE_KEY)
+        self.press(dialog, OK)
+        self.store.write.assert_called_once_with(FAKE_KEY)
+        self.assertEqual(self.in_use()[2], sealed_sim.DEFAULT_MODEL)  # and the settings
+
+    def test_a_store_that_fails_says_why_and_the_key_is_used_until_the_app_closes(self):
+        self.without_environment_key()
+        self.store.write.side_effect = OSError("the keyring is locked")
+        dialog = self.open_dialog()
+        for save in (dialog.save_key.click, lambda: self.press(dialog, OK, closes=False)):
+            dialog.new_key.setText(FAKE_KEY)
+            save()
+            self.assertEqual(dialog.error.text(), "The key couldn't be saved: the keyring is locked. The app uses it "
+                                                  "only until you close it.")
+            self.assertEqual((dialog.new_key.text(), dialog.api_key.text(), keystore.key()),
+                             ("", "A key is in use until you close the app. It isn't saved.", FAKE_KEY))
+        self.assert_not_shown(FAKE_KEY)
+        self.press(dialog, OK)  # the field is empty now: OK saves the settings
+        self.assertNotIn(FAKE_KEY, self.ini.read_text(encoding="utf-8"))
+
+    def test_what_cant_be_a_key_is_refused(self):
+        self.without_environment_key()
+        dialog = self.open_dialog()
+        dialog.new_key.setText("sk-ant-a\tb")
+        dialog.save_key.click()
+        self.assertEqual(dialog.error.text(), "The key contains a line break or another character that can't be in a "
+                                              "key. Copy the key again and paste it without extra characters.")
+        self.store.write.assert_not_called()
+        self.assertEqual((dialog.new_key.text(), dialog.api_key.text()), ("", "No key is saved."))
 
     def test_python_m_desktop_shows_the_main_window(self):
         self.window.close()
@@ -262,6 +334,8 @@ class DesktopTest(unittest.TestCase):
             app.closeAllWindows()
             return 0
         fake_app = mock.Mock(**{"exec.side_effect": run_loop})
+        self.store.read.return_value = FAKE_KEY
+        self.without_environment_key()
         with mock.patch("PySide6.QtWidgets.QApplication", return_value=fake_app), \
                 mock.patch("PySide6.QtCore.QSettings", side_effect=lambda *names: self.saved()) as opened, \
                 self.assertRaises(SystemExit) as done:
@@ -269,6 +343,7 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(done.exception.code, 0)
         self.assertEqual([type(w) for w in visible], [desktop_window.MainWindow])
         opened.assert_called_with("mtg_sim", "mtg_sim")
+        self.assertEqual(keystore.key(), FAKE_KEY)  # the saved key, read when the app started
 
 
 if __name__ == "__main__":
