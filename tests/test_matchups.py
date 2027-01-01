@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -14,10 +15,24 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 import sealed_sim  # noqa: E402
 from desktop import matchups  # noqa: E402
 from sealed_sim import SimError  # noqa: E402
+
+# An app that builds in the matchup sys.argv[1] from the pools sys.argv[2:] and is closed while Claude works.
+CLOSED_DURING_A_BUILD = """import os, sys
+from pathlib import Path
+from desktop import matchups
+
+def engine(mine, opp, work, *args, **options):
+    (work / "pools.json").write_text("{", encoding="utf-8")
+    os._exit(3)
+
+matchups.build(engine, Path(sys.argv[1]), {"my_pool": sys.argv[2], "opponent_pool": sys.argv[3], "notes": ""},
+               "some-model", print)
+"""
 
 NOW = datetime(2026, 12, 19, 15, 0)
 CARDS = {"Serra Angel": ("Creature — Angel", "{3}{W}{W}", 5), "Healer's Hawk": ("Creature — Bird", "{W}", 1),
@@ -1000,6 +1015,51 @@ class BuildTest(MatchupsTest):
                     self.assertEqual(self.build(), "Can't open decks.md: No space left on device.")
                 self.assertEqual(sorted(self.files()), sorted({*self.BUILT, "matchup.json"} - {"decks.md"}))
                 self.assertEqual((self.temporary(), self.listed()["Week 6"].status), ([], "Decks built"))
+
+    def test_a_good_build_removes_the_folders_of_builds_that_were_stopped(self):
+        outside = self.dir / "outside"  # another build's folder
+        outside.mkdir()
+        for name in ("build.lock", "pools.json"):
+            (outside / name).write_text("theirs", encoding="utf-8")
+        closed = subprocess.run([sys.executable, "-c", CLOSED_DURING_A_BUILD, str(self.path), str(self.mine),
+                                 str(self.opp)], cwd=ROOT, capture_output=True, text=True, timeout=60)
+        self.assertEqual(closed.returncode, 3, closed.stderr)
+        older = Path(tempfile.mkdtemp(prefix="build-", dir=self.path))  # of an app without locks
+        (older / "claude_reply.json").write_text("{", encoding="utf-8")
+        make_link(self.path / "build-link", outside)
+        self.assertEqual(len(self.temporary()), 3)
+        self.assertEqual(self.build(), "")
+        self.assertEqual(self.temporary(), [self.path / "build-link"])
+        self.assertEqual(self.files(outside), {"build.lock": b"theirs", "pools.json": b"theirs"})
+
+    def test_a_good_build_keeps_the_folders_that_have_finished_decks(self):
+        kept, half = self.path / "build-kept", self.path / "build-half"
+        for folder in (kept, half):
+            sealed_sim.build_decks(self.mine, self.opp, folder)
+        (half / "plan.json").write_text('{"mine": [', encoding="utf-8")  # the app was closed while it was written
+        self.assertEqual(self.build(), "")
+        self.assertEqual(self.temporary(), [kept])
+        self.assertEqual(sorted(self.files(kept)), self.BUILT)
+
+    def test_a_good_build_keeps_the_folder_of_a_build_that_still_runs(self):
+        Path(tempfile.mkdtemp(prefix="build-", dir=self.path))  # of a build that was stopped
+        seen = []
+
+        def still_running(mine, opp, work, *args, **options):
+            seen.extend([self.build(), self.temporary(), [work]])  # another window's build ends meanwhile
+            raise SimError("No decks.")
+        setup = {"my_pool": str(self.mine), "opponent_pool": str(self.opp), "notes": ""}
+        with self.assertRaises(SimError):
+            matchups.build(still_running, self.path, setup, "some-model", lambda *step: None)
+        built, left, running = seen
+        self.assertEqual((built, left), ("", running))
+        self.assertEqual(self.temporary(), [])
+
+    def test_a_stopped_build_whose_lock_is_a_link_stays(self):
+        stopped = Path(tempfile.mkdtemp(prefix="build-", dir=self.path))
+        make_link(stopped / "build.lock", self.dir / "gone")
+        self.assertEqual(self.build(), "")
+        self.assertEqual((self.temporary(), (self.dir / "gone").exists()), ([stopped], False))
 
     def test_half_a_card_cache_does_not_replace_a_good_one(self):
         good = '{"by_id": {}, "by_name": {"old card": {}}}'

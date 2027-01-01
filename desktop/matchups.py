@@ -22,6 +22,11 @@ from typing import NamedTuple
 import sealed_sim
 from sealed_sim import SimError
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 SETUP = {"my_pool": "", "opponent_pool": "", "notes": ""}  # matchup.json's keys; it may hold others
 # A build's files besides plan.json and the decks. A later build replaces them.
 FILES = ("card_cache.json", "pools.json", "claude_reply.json", "decks.md")
@@ -366,17 +371,19 @@ def build(engine, path, setup, model, progress):
     """Have the engine's build_decks build into a temporary folder in the matchup, then put the result in place.
 
     The request to Claude takes minutes. Whatever turns up in the matchup until it ends stays as it is. If anything
-    can't be put in place, the temporary folder stays, and the SimError names it."""
+    can't be put in place, the temporary folder stays, and the SimError names it. A good build then removes the folders
+    of builds that were stopped."""
     check_free(path)
     for key in ("my_pool", "opponent_pool"):
         check_pool(setup[key], path)
     path.mkdir(parents=True, exist_ok=True)  # it may have been removed since its page opened
     work, error = Path(tempfile.mkdtemp(prefix="build-", dir=path)), None
     try:
-        cache = read_own(path / "card_cache.json")
-        if all(isinstance(cache.get(part), dict) for part in ("by_id", "by_name")):  # or the cards are fetched again
-            (work / "card_cache.json").write_text(json.dumps(cache, indent=1), encoding="utf-8")
-        engine(setup["my_pool"], setup["opponent_pool"], work, model, setup["notes"], progress, stop_on_unknown=True)
+        with held(work):
+            cache = read_own(path / "card_cache.json")
+            if all(isinstance(cache.get(part), dict) for part in ("by_id", "by_name")):  # or the cards are fetched again
+                (work / "card_cache.json").write_text(json.dumps(cache, indent=1), encoding="utf-8")
+            engine(setup["my_pool"], setup["opponent_pool"], work, model, setup["notes"], progress, stop_on_unknown=True)
     except BaseException as failed:
         error = failed
     problem = put_in_place(work, path, finished=not error)
@@ -385,6 +392,43 @@ def build(engine, path, setup, model, progress):
     shutil.rmtree(work, ignore_errors=True)
     if error:
         raise error
+    remove_stopped(path)
+
+
+@contextlib.contextmanager
+def held(folder):
+    """Hold the lock of a build's folder: no other window's build removes the folder while it's held. OSError if another
+    build holds it. The system ends the lock of an app that dies. After, the lock file is removed."""
+    file = folder / "build.lock"
+    if file.is_symlink():  # opening it could make a file where it leads
+        raise OSError(errno.ELOOP, "It's a link", str(file))
+    lock = os.open(file, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o666)  # never written to
+    try:
+        if os.name == "nt":
+            msvcrt.locking(lock, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(lock)
+        raise
+    try:
+        yield
+    finally:
+        os.close(lock)  # first: Windows can't remove an open file
+        with contextlib.suppress(OSError):
+            os.remove(file)
+
+
+def remove_stopped(path):
+    """Remove the build folders in the matchup that no build holds and that have no whole plan.json. A link, and any
+    folder that can't be checked or removed, stays."""
+    with contextlib.suppress(OSError):
+        for folder in list(path.glob("build-*")):
+            with contextlib.suppress(OSError):
+                if not is_link(folder) and not is_json(folder / "plan.json"):
+                    with held(folder):  # only to know that no build runs in it: a build never starts in an old folder
+                        pass
+                    shutil.rmtree(folder)
 
 
 def put_in_place(work, path, finished):
