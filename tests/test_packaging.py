@@ -12,7 +12,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_ID = "{{683C6BA2-B52E-41DA-A740-0482848989B4}"  # never change it: a newer setup finds the installed app by it
-PINNED = re.compile(r"uses: [\w.-]+/[\w.-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$", re.M)
+PIN = r"@[0-9a-f]{40} # v\d+\.\d+\.\d+"  # a commit with its version: any, so a Dependabot bump still passes
+PINNED = re.compile(rf"uses: [\w.-]+/[\w.-]+{PIN}$", re.M)
 
 
 def assert_actions_pinned(test, workflow):
@@ -226,7 +227,7 @@ class BuildWorkflowTest(unittest.TestCase):
                              'test ! -e "$app/mtg_sim.exe"', f'reg query {setting} | grep -E "REG_SZ +kept\\s*$"')
 
         keep = self.step(names[7])
-        self.assertIn("uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2", keep)
+        self.assertRegex(keep, rf"uses: actions/upload-artifact{PIN}\n")
         self.assertIn("name: installer\n", keep)
         self.assertIn("path: dist/mtg-sim-${{ env.VERSION }}-setup.exe\n", keep)
         self.assertIn("if-no-files-found: error", keep)
@@ -268,7 +269,9 @@ class BuildWorkflowTest(unittest.TestCase):
                              f"grep -Fx ci-planted=kept {settings}")
 
         keep = self.step(names[4])
-        self.assertIn("uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2", keep)
+        self.assertRegex(keep, rf"uses: actions/upload-artifact{PIN}\n")
+        # at the installer's pin too: Dependabot bumps them together
+        self.assertEqual(len(set(re.findall(rf"uses: actions/upload-artifact({PIN})\n", self.workflow))), 1)
         self.assertIn("name: deb\n", keep)
         self.assertIn("path: dist/mtg-sim_${{ env.VERSION }}_amd64.deb\n", keep)  # not the 0.0.0 one
         self.assertIn("if-no-files-found: error", keep)
@@ -287,9 +290,10 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertIn("uses: ./.github/workflows/build.yml\n", self.jobs["build"])
         release = self.jobs["release"]
         self.assertIn("needs: build\n", release)
-        downloads = re.findall(r"uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8\.0\.2\n"
+        downloads = re.findall(rf"uses: actions/download-artifact({PIN})\n"
                                r"        with:\n          name: ([\w-]+)\n          path: ([\w-]+)\n", release)
-        self.assertEqual(downloads, [("installer", "installer"), ("deb", "deb")])
+        self.assertEqual([(name, path) for _, name, path in downloads], [("installer", "installer"), ("deb", "deb")])
+        self.assertEqual(len({pin for pin, _, _ in downloads}), 1)  # both at one pin: Dependabot bumps them together
         self.assertRegex(release, r'gh release create "\$TAG" .*"installer/mtg-sim-\$\{TAG#v\}-setup\.exe" '
                                   r'"deb/mtg-sim_\$\{TAG#v\}_amd64\.deb" SHA256SUMS\n')
 
@@ -355,9 +359,17 @@ class ReadmeTest(unittest.TestCase):
             # the terminal's later commands get the key too, so it isn't for one launch
             self.assertIn("The variable stays available to later commands in that terminal until you clear it or close the "
                           "terminal.", install, title)
-            self.assertIn("A secret manager can supply the key to the app alone instead.", install, title)
+            # the app starts Java and Forge without clearing its environment, so they get the key too
+            self.assertIn("A secret manager can set the key for this launch without setting it in your terminal. "
+                          "Programs the app starts, including Forge, can inherit it.", install, title)
+            self.assertNotIn("to the app alone", install, title)
             for words in "one launch", "single launch":
                 self.assertNotIn(words, install, title)
+
+    def test_the_windows_upgrade_offers_to_close_the_app_as_the_restart_manager_does(self):
+        [upgrade] = [line for line in heading(self.readme, "Install on Windows").splitlines() if line.startswith("- **Upgrade**")]
+        self.assertIn("It offers to close the app if it's open,", upgrade)  # CloseApplications=yes asks first, unless silent
+        self.assertNotIn("It closes the app", upgrade)
 
     def test_the_ci_section_claims_only_what_the_removal_check_proves(self):
         [sentence] = [s for s in heading(self.readme, "Continuous integration").split(". ") if "removes the package" in s]
