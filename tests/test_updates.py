@@ -127,6 +127,23 @@ class VersionTest(UpdatesTest):
         with open(ROOT / "pyproject.toml", "rb") as file:
             self.assertEqual(APP_VERSION(), tomllib.load(file)["project"]["version"])
 
+    def test_a_version_that_is_not_three_numbers_is_refused_and_named(self):
+        path = self.temp / "pyproject.toml"
+        with mock.patch.object(updates, "PYPROJECT", path), mock.patch.object(updates, "app_version", APP_VERSION):
+            path.write_text('[project]\nversion = "0.10.0"\n', encoding="utf-8")
+            self.assertEqual(updates.app_version(), "0.10.0")
+            for toml, found in (('"1.x.3"', "'1.x.3'"), ('"1.2"', "'1.2'"), ('"1.2.3.4"', "'1.2.3.4'"), ('""', "''"),
+                                ("1", "1")):
+                with self.subTest(version=toml):
+                    path.write_text(f"[project]\nversion = {toml}\n", encoding="utf-8")
+                    message = (f"The app's version in {path} is {found}, not three numbers (X.Y.Z), so the app can't "
+                               "compare it with GitHub's releases.")
+                    for work in updates.app_version, updates.check:  # what Check for updates shows
+                        with self.assertRaises(SimError) as refused:
+                            work()
+                        self.assertEqual(str(refused.exception), message)
+            self.assertEqual(self.github.urls(), [], "the check asks GitHub nothing with such a version")
+
     def test_the_built_app_has_pyproject_toml_where_the_app_reads_it(self):
         # look.py finds the fonts next to it, in desktop/fonts, in the repo and in the built app alike. So the top
         # of the built app, where the spec puts pyproject.toml, is desktop/'s parent, as the repo root is.
