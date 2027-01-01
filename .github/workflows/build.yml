@@ -176,7 +176,7 @@ jobs:
             }
             $code = Invoke-Program "$PWD\dist\mtg-sim-0.0.0-setup.exe" '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' 300
             if ($code -ne 0) { Fail "The older setup ended with code $code, not 0." }
-            $planted = [datetime]::new(2000, 1, 1, 0, 0, 0, 'Utc')
+            $planted = [datetime]::new(2000, 1, 1, 0, 0, 0, [System.DateTimeKind]::Utc)
             (Get-Item $exe).LastWriteTimeUtc = $planted # both setups hold the same file: one that replaces it changes its time
             $start = [Diagnostics.ProcessStartInfo]::new($exe)
             $null = $start.Environment.Remove('QT_QPA_PLATFORM') # a real window, as a user's app has: the Restart Manager closes the app through it

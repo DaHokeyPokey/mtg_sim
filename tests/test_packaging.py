@@ -262,10 +262,21 @@ class BuildWorkflowTest(unittest.TestCase):
             self.assertIsNotNone(found, check)
             at = found.end()
 
-        # No wait without a time limit, and the app this step started is stopped whatever happens.
-        self.assertTrue(all(re.findall(r"WaitForExit\((.*?)\)", step)))
-        self.assertTrue(all(seconds.isdigit() for seconds in re.findall(r"Wait-Until\s+(\S+)", step)))
+        [planted] = re.findall(r"\$planted = (\[datetime\]::new\(.*?\))", step)
+        self.assertTrue(planted.endswith(", [System.DateTimeKind]::Utc)"), planted)  # pwsh takes a string 'Utc' for milliseconds
+
+        # Every wait the step needs is there, each with a positive bound: a deleted wait or -1 could hang the job.
+        positive = r"[1-9]\d*"
+        self.assertEqual(re.findall(r"WaitForExit\((.*?)\)", step), ["$seconds * 1000"])  # in Invoke-Program
+        invoked = [call.split(" # ")[0].split()[-1] for call in re.findall(r"= Invoke-Program (.*)", step)]
+        self.assertEqual(len(invoked), 3, invoked)  # the older setup, this version's setup and the self-test
+        self.assertTrue(all(re.fullmatch(positive, seconds) for seconds in invoked), invoked)
+        waited = re.findall(r"Wait-Until\s+(\S+)", step)
+        self.assertEqual(len(waited), 2, waited)  # for the uninstaller to unregister the app, then for the app's window
+        self.assertTrue(all(re.fullmatch(positive, seconds) for seconds in waited), waited)
         self.assertNotRegex(step, r"-Wait\b|Wait-Process(?!.*-Timeout)")
+
+        # The app this step started is stopped whatever happens.
         self.assertRegex(step, r"(?s)\} finally \{.*\$app.*\.Kill\(")
         self.assertRegex(step, r"Get-Content \$log")  # setup's log, when the step fails
         self.assertIn("::error::", step)
