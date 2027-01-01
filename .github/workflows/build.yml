@@ -142,6 +142,59 @@ jobs:
           done
           test ! -e "$app/mtg_sim.exe"
           reg query 'HKCU\Software\mtg_sim\mtg_sim' /v ci-planted | grep -E "REG_SZ +kept\s*$"
+      - name: Setup closes the older app when it's open and upgrades it
+        if: runner.os == 'Windows'
+        shell: pwsh # .NET's Process has the Windows PID, the exit code and waits with a time limit
+        run: |
+          $exe = "$env:LOCALAPPDATA\Programs\Sealed deck sim\mtg_sim.exe"
+          $log = "$env:RUNNER_TEMP\setup-with-the-app-open.log"
+          function Fail($message) { # Write-Host: a function's output would be its return value
+            if (Test-Path $log) { Get-Content $log | Out-Host }
+            Write-Host "::error::$message"
+            exit 1
+          }
+          function Wait-Until($seconds, $done) { # $true once $done holds, $false if it doesn't within $seconds
+            $deadline = (Get-Date).AddSeconds($seconds)
+            while (-not (& $done)) {
+              if ((Get-Date) -gt $deadline) { return $false }
+              Start-Sleep -Milliseconds 500
+            }
+            $true
+          }
+          function Invoke-Program($path, $arguments, $seconds) { # its exit code; stopped if it runs longer than $seconds
+            $program = [Diagnostics.Process]::Start($path, $arguments)
+            if (-not $program.WaitForExit($seconds * 1000)) {
+              $program.Kill($true)
+              Fail "$path $arguments didn't end within $seconds seconds."
+            }
+            $program.ExitCode
+          }
+          try {
+            # The uninstaller may still be finishing from TEMP, and while the app is registered the older setup refuses.
+            if (-not (Wait-Until 60 { -not (Test-Path -LiteralPath "Registry::$env:APP_KEY") })) {
+              Fail "The app was still registered 60 seconds after the uninstaller."
+            }
+            $code = Invoke-Program "$PWD\dist\mtg-sim-0.0.0-setup.exe" '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' 300
+            if ($code -ne 0) { Fail "The older setup ended with code $code, not 0." }
+            $planted = [datetime]::new(2000, 1, 1, 0, 0, 0, [System.DateTimeKind]::Utc)
+            (Get-Item $exe).LastWriteTimeUtc = $planted # both setups hold the same file: one that replaces it changes its time
+            $start = [Diagnostics.ProcessStartInfo]::new($exe)
+            $null = $start.Environment.Remove('QT_QPA_PLATFORM') # a real window, as a user's app has: the Restart Manager closes the app through it
+            $app = [Diagnostics.Process]::Start($start)
+            $opened = Wait-Until 60 { $app.Refresh(); $app.HasExited -or $app.MainWindowHandle -ne 0 }
+            if (-not $opened -or $app.HasExited) { Fail "The older app isn't open with a window, so there is nothing for setup to close." }
+            # /CLOSEAPPLICATIONS stands for the user answering "close the apps" on setup's page that offers it.
+            $code = Invoke-Program "$PWD\dist\mtg-sim-$env:VERSION-setup.exe" "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /LOG=`"$log`"" 300
+            if ($code -ne 0) { Fail "Setup ended with code $code, not 0, with the older app open." }
+            if (-not $app.HasExited) { Fail "Setup left the older app running (PID $($app.Id))." }
+            if ((Get-Item $exe).LastWriteTimeUtc -eq $planted) { Fail "Setup didn't replace the older app." }
+            $version = Get-ItemPropertyValue -LiteralPath "Registry::$env:APP_KEY" -Name DisplayVersion
+            if ($version -ne $env:VERSION) { Fail "Setup registered version $version, not $env:VERSION." }
+            $code = Invoke-Program $exe '--self-test' 120 # offscreen, from the job's env
+            if ($code -ne 0) { Fail "The upgraded app's --self-test ended with code $code." }
+          } finally {
+            if ($app -and -not $app.HasExited) { $app.Kill($true) } # the app this step started never outlives it
+          }
       - name: Keep the installer for release.yml
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
