@@ -38,7 +38,7 @@ def setUpModule():
     global app  # Qt needs the one QApplication to stay alive
     app = QApplication.instance() or QApplication([])
     # No test may reach the network, launch Forge or start an installer.
-    for owner, name in ((sealed_sim, "http_json"), (updates.urllib.request, "urlopen"),
+    for owner, name in ((sealed_sim, "http_json"), (updates.urllib.request, "urlopen"), (updates.OPENER, "open"),
                         (sealed_sim.subprocess, "run"), (sealed_sim.subprocess, "Popen")):
         refuse = mock.patch.object(owner, name, side_effect=AssertionError("tests must stub network and process calls"))
         refuse.start()
@@ -180,6 +180,53 @@ class CheckForUpdatesTest(unittest.TestCase):
         self.start_installer.assert_not_called()
         self.assertTrue(self.window.isVisible())
 
+        self.press(self.check_for_updates(), "Download")
+        self.press(self.box(), "Install and close")
+        self.start_installer.assert_called_once_with(self.dir / EXE)
+        self.assertFalse(self.window.isVisible())
+
+    def busy(self, name):
+        """A build (name "building") or a test ("testing") that is running, as the window keeps it. Nothing runs."""
+        work = mock.Mock(path=self.dir / "Week 6", cancel=threading.Event())
+        setattr(self.window, name, work)
+        self.addCleanup(setattr, self.window, name, None)  # before the window closes
+        return work
+
+    def assert_installer_waits(self, name, work, box):
+        words = {"building": "Claude is still building decks.", "testing": "Week 6 is still being tested."}[name]
+        self.assertIn(words, box.text())
+        self.assertIn("The installer hasn't started, because it closes the app.", box.text())
+        self.assertEqual(box.icon(), QMessageBox.Icon.Warning)
+        self.assertEqual(self.labels(box), ["Install and close", "Not now"])
+        self.start_installer.assert_not_called()
+        self.assertTrue(self.window.isVisible())
+        self.assertIs(getattr(self.window, name), work)  # it goes on
+        self.assertFalse(work.cancel.is_set())
+        self.assertFalse(self.window.leaving)
+        self.assertEqual(work.method_calls, [])
+
+    def test_a_running_build_keeps_the_installer_waiting_until_a_later_install_and_close(self):
+        work = self.busy("building")
+        self.press(self.check_for_updates(), "Download")
+        self.press(self.box(), "Install and close")
+        self.assert_installer_waits("building", work, box := self.box())
+        self.press(box, "Install and close")  # still building
+        self.assert_installer_waits("building", work, box := self.box())
+        self.window.building = None  # the build is done
+        self.press(box, "Install and close")
+        self.start_installer.assert_called_once_with(self.dir / EXE)
+        self.assertFalse(self.window.isVisible())
+
+    def test_a_test_started_during_the_download_keeps_the_installer_waiting_until_a_new_try(self):
+        self.download.side_effect = lambda release: self.go_on.wait(10) and self.dir / release.file
+        self.press(self.check_for_updates(), "Download")
+        work = self.busy("testing")  # started while the installer downloads
+        self.go_on.set()
+        self.press(self.box(), "Install and close")
+        self.assert_installer_waits("testing", work, box := self.box())
+        self.press(box, "Not now")
+        self.assertIsNone(app.activeModalWidget())
+        self.window.testing = None  # the test is done
         self.press(self.check_for_updates(), "Download")
         self.press(self.box(), "Install and close")
         self.start_installer.assert_called_once_with(self.dir / EXE)

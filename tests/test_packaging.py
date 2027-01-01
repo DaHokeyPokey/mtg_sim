@@ -377,6 +377,8 @@ class ReadmeTest(unittest.TestCase):
         update = heading(self.readme, "Update the app")
         for words in ("**Help > Check for updates**", "only when you click it", "never the API key", "`SHA256SUMS`",
                       "deleted and nothing runs", "a broken download", "asks, then starts the installer and closes",
+                      "While Claude builds decks or a test runs, it doesn't start the installer",
+                      "choose **Install and close** again", "without `ANTHROPIC_API_KEY`",
                       "`sudo apt install`", "never asks for admin rights", "By hand",
                       "[Install on Windows](#install-on-windows)", "[Install on Ubuntu](#install-on-ubuntu)",
                       "settings, matchups and `run/` folders stay"):
@@ -384,9 +386,11 @@ class ReadmeTest(unittest.TestCase):
         for title in "Install on Windows", "Install on Ubuntu":
             self.assertIn("[Update the app](#update-the-app)", heading(self.readme, title), title)
 
-    def test_the_app_folder_holds_pyproject_toml_for_the_version(self):
-        self.assertIn("the fonts with their licenses, and `pyproject.toml` for the app's version",
-                      heading(self.readme, "Build the app folder"))
+    def test_the_app_folder_holds_pyproject_toml_for_the_version_and_the_self_test_reads_it(self):
+        folder = heading(self.readme, "Build the app folder")
+        self.assertIn("the fonts with their licenses, and `pyproject.toml` for the app's version", folder)
+        self.assertIn("ends with code 0, or with 1 if the fonts didn't load or the app's version couldn't be read from "
+                      "that `pyproject.toml`.", folder)
 
 
 if __name__ == "__main__":

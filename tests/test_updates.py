@@ -1,5 +1,7 @@
 """desktop/updates.py (#85): the check for a newer release on GitHub, the download and its checksum, and how the
-installer or the .deb is handed over. Offline: a fake urlopen answers for GitHub. It runs without PySide6."""
+installer or the .deb is handed over. Offline: a fake network answers for GitHub, under the app's own opener, so its
+redirects are handled as they would be. It runs without PySide6."""
+import email.message
 import hashlib
 import io
 import json
@@ -10,6 +12,8 @@ import tempfile
 import tomllib
 import unittest
 import urllib.error
+import urllib.request
+import urllib.response
 from pathlib import Path, PurePosixPath
 from unittest import mock
 
@@ -18,7 +22,9 @@ sys.path.insert(0, str(ROOT))
 from desktop import updates  # noqa: E402
 from sealed_sim import SimError  # noqa: E402
 
-APP_VERSION = updates.app_version  # the real one: the tests put a fake in its place
+APP_VERSION = updates.app_version  # the real ones: the tests put fakes in their place
+REAL_OPENER = updates.OPENER
+REDIRECTED = "GitHub sent the app on to an address that isn't https, so the app stopped there."
 
 LATEST = "https://api.github.com/repos/DaHokeyPokey/mtg_sim/releases/latest"
 NOTES = "https://github.com/DaHokeyPokey/mtg_sim/releases/tag/v0.2.0"
@@ -39,31 +45,37 @@ def answer(tag="v0.2.0", names=(EXE, DEB, "SHA256SUMS"), base=BASE, notes=NOTES)
             "assets": [{"name": name, "browser_download_url": base + name, "size": 1} for name in names]}
 
 
-class Response(io.BytesIO):
-    def __init__(self, data, url):
-        super().__init__(data)
-        self.url = url  # where the answer came from, after any redirect
-
-
-class GitHub:
-    """Stands in for urllib.request.urlopen. It answers by URL from self.answers and keeps every request."""
+class GitHub(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    """Stands in for the network, in place of urllib's own HTTP and HTTPS handlers. It answers by URL from
+    self.answers and keeps every request: bytes or a file is the answer, an int that HTTP error, (code, url) a redirect
+    to url, and an exception is raised. It never opens an http URL."""
 
     def __init__(self, **answers):
+        super().__init__()
         self.answers = {LATEST: json.dumps(answer()).encode(), BASE + "SHA256SUMS": sums(),
                         **{BASE + name: data for name, data in FILES.items()}, **answers}
         self.requests = []
 
-    def __call__(self, request, timeout=None):
-        assert timeout, "every request has a timeout"
+    def http_open(self, request):
+        raise AssertionError(f"the app opened an http URL: {request.full_url}")
+
+    def https_open(self, request):
+        assert request.timeout == updates.TIMEOUT, "every request has the app's timeout"
         self.requests.append(request)
-        url = getattr(request, "full_url", request)
-        served = self.answers[url]
+        served, code, headers = self.answers[request.full_url], 200, email.message.Message()
         if isinstance(served, BaseException):
             raise served
-        return served if isinstance(served, io.IOBase) else Response(served, url)
+        if isinstance(served, int):
+            served, code = b"", served
+        elif isinstance(served, tuple):
+            (code, headers["Location"]), served = served, b""
+        response = urllib.response.addinfourl(served if isinstance(served, io.IOBase) else io.BytesIO(served),
+                                              headers, request.full_url, code)
+        response.msg = "fake"
+        return response
 
     def urls(self):
-        return [getattr(request, "full_url", request) for request in self.requests]
+        return [request.full_url for request in self.requests]
 
 
 class UpdatesTest(unittest.TestCase):
@@ -72,7 +84,9 @@ class UpdatesTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.temp = Path(tmp.name)
-        for patch in (mock.patch("urllib.request.urlopen", self.github),
+        for patch in (mock.patch.object(updates, "OPENER", urllib.request.build_opener(updates.HttpsRedirects,
+                                                                                       self.github)),
+                      mock.patch("urllib.request.urlopen", side_effect=AssertionError("the app's opener, not urlopen")),
                       mock.patch.object(updates.subprocess, "Popen", side_effect=AssertionError("nothing may run")),
                       mock.patch.object(tempfile, "tempdir", str(self.temp)),  # where a new temporary folder goes
                       mock.patch.object(updates, "app_version", return_value="0.1.0"),
@@ -95,6 +109,17 @@ class UpdatesTest(unittest.TestCase):
             work(*args)
         self.assertIn(words, str(refused.exception))
         return str(refused.exception)
+
+    def assert_nothing_kept(self):
+        self.assertEqual(list(self.temp.iterdir()), [])  # the new folder went, with whatever it held
+
+    def assert_nothing_about_the_user(self, request):
+        """Only what urllib itself sends: no token, no sign-in, no other header."""
+        self.assertEqual(sorted(dict(request.header_items())), ["Host", "User-agent"])
+        self.assertTrue(request.get_header("User-agent").startswith("Python-urllib/"))
+        self.assertEqual(request.get_method(), "GET")
+        self.assertIsNone(request.data)
+        self.assertFalse(FAKE_KEY in repr(vars(request)), "the API key is in a request")
 
 
 class VersionTest(UpdatesTest):
@@ -155,10 +180,7 @@ class CheckTest(UpdatesTest):
             updates.check()
         self.assertEqual(self.github.urls(), [LATEST])
         [request] = self.github.requests
-        self.assertEqual(request.headers, {})  # only what urllib itself sends
-        self.assertEqual(request.get_method(), "GET")
-        self.assertIsNone(request.data)
-        self.assertNotIn(FAKE_KEY, repr(vars(request)))
+        self.assert_nothing_about_the_user(request)
 
     def test_a_tag_that_is_not_vX_Y_Z_fails_the_check(self):
         for tag in ("0.2.0", "v0.2", "v0.2.0.1", "v0.2.0-beta", "V0.2.0", "v0.2.0 ", "nightly", "", "v٠.2.0", 20, None):
@@ -211,9 +233,6 @@ class DownloadTest(UpdatesTest):
         self.github.requests.clear()
         return updates.Release(**{**vars(release), **changes})
 
-    def assert_nothing_kept(self):
-        self.assertEqual(list(self.temp.iterdir()), [])  # the new folder went, with whatever it held
-
     def test_a_download_that_matches_sha256sums_is_kept_in_a_new_temporary_folder(self):
         for name, machine, file in ("Windows", "AMD64", EXE), ("Linux", "x86_64", DEB):
             with self.subTest(name), self.system(name, machine):
@@ -224,7 +243,7 @@ class DownloadTest(UpdatesTest):
                 self.assertEqual(list(path.parent.iterdir()), [path])
                 self.assertEqual(self.github.urls(), [BASE + "SHA256SUMS", BASE + file])
                 for request in self.github.requests:
-                    self.assertEqual(getattr(request, "headers", {}), {})
+                    self.assert_nothing_about_the_user(request)
         self.assertEqual(len(list(self.temp.iterdir())), 2)  # a new folder each time
 
     def test_a_checksum_mismatch_is_refused_the_file_deleted_and_nothing_run(self):
@@ -274,12 +293,12 @@ class DownloadTest(UpdatesTest):
         self.assert_nothing_kept()
 
     def test_a_download_that_fails_partway_is_deleted(self):
-        class CutOff(Response):
+        class CutOff(io.BytesIO):
             def read(self, size=-1):
                 if self.tell():
                     raise TimeoutError("timed out")
                 return super().read(4)
-        self.serve(**{BASE + EXE: CutOff(FILES[EXE], BASE + EXE)})
+        self.serve(**{BASE + EXE: CutOff(FILES[EXE])})
         self.assert_refused("Couldn't reach GitHub (timed out)", updates.download, self.release())
         self.assert_nothing_kept()
 
@@ -291,21 +310,59 @@ class DownloadTest(UpdatesTest):
                 self.assert_nothing_kept()
                 self.github.answers.update(GitHub().answers)
 
-    def test_a_redirect_away_from_https_is_refused(self):
-        for url in BASE + "SHA256SUMS", BASE + EXE:
-            with self.subTest(url):
-                self.serve(**{url: Response(self.github.answers[url], url.replace("https:", "http:"))})
-                self.assert_refused("GitHub's answer wasn't what the app expected", updates.download, self.release())
-                self.assert_nothing_kept()
-                self.github.answers.update(GitHub().answers)
+
+
+class RedirectTest(UpdatesTest):
+    def test_the_apps_opener_checks_every_redirect_and_adds_no_header(self):
+        redirects = [type(handler) for handler in REAL_OPENER.handlers
+                     if isinstance(handler, urllib.request.HTTPRedirectHandler)]
+        self.assertEqual(redirects, [updates.HttpsRedirects])
+        self.assertEqual([name for name, _ in REAL_OPENER.addheaders], ["User-agent"])
+
+    def test_redirects_to_https_are_followed(self):
+        moved, cdn = "https://api.github.com/repositories/1/releases/latest", "https://release-assets.example/setup"
+        self.serve(**{LATEST: (301, moved), moved: json.dumps(answer()).encode(), BASE + EXE: (302, cdn),
+                      cdn: FILES[EXE]})
+        _, release = updates.check()
+        self.assertEqual(updates.download(release).read_bytes(), FILES[EXE])
+        self.assertEqual(self.github.urls(), [LATEST, moved, BASE + "SHA256SUMS", BASE + EXE, cdn])
+        for request in self.github.requests:
+            self.assert_nothing_about_the_user(request)
+
+    def test_a_redirect_to_http_is_refused_at_every_hop(self):
+        hop, back = "http://release-assets.example/hop", "https://release-assets.example/back"
+        _, release = updates.check()
+        for url in LATEST, BASE + "SHA256SUMS", BASE + EXE:
+            work = updates.check if url == LATEST else lambda: updates.download(release)
+            for name, chain in (("https, http", {url: (302, hop)}),
+                                ("https, http, https", {url: (302, hop), hop: (302, back), back: FILES[EXE]}),
+                                ("https, https, http", {url: (302, back), back: (307, hop)})):
+                with self.subTest(url, chain=name):
+                    self.github.answers.update(GitHub().answers, **chain)
+                    self.github.requests.clear()
+                    self.assert_refused(REDIRECTED, work)  # GitHub.http_open fails the test if hop is opened
+                    self.assertNotIn(hop, self.github.urls())
+                    self.assert_nothing_kept()
+        updates.subprocess.Popen.assert_not_called()
 
 
 class HandOverTest(UpdatesTest):
-    def test_the_installer_starts_with_list_args_and_no_shell(self):
+    def test_the_installer_starts_with_list_args_no_shell_and_without_the_api_key(self):
         updates.subprocess.Popen.side_effect = None
         path = self.temp / "mtg-sim-update-x" / EXE
-        updates.start_installer(path)
-        updates.subprocess.Popen.assert_called_once_with([str(path)])
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": FAKE_KEY, "MTG_SIM_TEST_HARMLESS": "kept"}):
+            updates.start_installer(path)
+            # No values in the messages: the environment can hold other secrets.
+            self.assertTrue(os.environ.get("ANTHROPIC_API_KEY") == FAKE_KEY, "the app's own key changed")
+            self.assertEqual(os.environ.get("MTG_SIM_TEST_HARMLESS"), "kept")
+            [call] = updates.subprocess.Popen.call_args_list
+            self.assertEqual(call.args, ([str(path)],))
+            self.assertEqual(sorted(call.kwargs), ["env"])  # no shell
+            env = call.kwargs["env"]
+            self.assertFalse("ANTHROPIC_API_KEY" in env, "the installer gets the API key")
+            self.assertEqual(env.get("MTG_SIM_TEST_HARMLESS"), "kept")
+            rest = {name: value for name, value in os.environ.items() if name != "ANTHROPIC_API_KEY"}
+            self.assertTrue(env == rest, "the installer doesn't get the rest of the environment as it is")
 
     def test_ubuntu_gets_the_apt_command_for_the_downloaded_file(self):
         self.assertEqual(updates.apt_command(PurePosixPath(f"/tmp/mtg-sim-update-ab_c/{DEB}")),

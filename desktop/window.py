@@ -566,12 +566,24 @@ class MainWindow(QMainWindow):
                         lambda: QApplication.clipboard().setText(command), no="Close")
 
     def install(self, path):
+        """Start the installer and close, but only when no build or test is running: what closeEvent would ask about.
+        Until then it asks to wait, and Install and close there tries again."""
+        waiting = []
+        if self.building:
+            waiting.append("Claude is still building decks.")
+        if self.testing:
+            waiting.append(f"{self.testing.path.name} is still being tested. You can cancel the test on its Test tab.")
+        if waiting:
+            self.update_box(" ".join(waiting) + " The installer hasn't started, because it closes the app. Choose "
+                            "Install and close again when that's done.", "Install and close",
+                            lambda: self.install(path), icon=QMessageBox.Icon.Warning)
+            return
         try:
             updates.start_installer(path)
         except OSError as error:
             self.update_box(matchups.explain(error), icon=QMessageBox.Icon.Warning)
             return
-        self.close()  # during a build or a test, closeEvent asks first, as always
+        self.close()
 
     def closeEvent(self, event):
         if not self.testing and (self.leaving or not self.building):

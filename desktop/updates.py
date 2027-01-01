@@ -7,6 +7,8 @@ changed on GitHub: the same trust as downloading the file by hand."""
 import contextlib
 import hashlib
 import http.client
+import json
+import os
 import platform
 import re
 import shlex
@@ -65,7 +67,7 @@ def github_errors():
         yield
     except urllib.error.HTTPError as err:
         err.close()  # it holds the connection
-        why =": not found. The repository may be private or gone." if err.code == 404 else ". Try again later."
+        why = ": not found. The repository may be private or gone." if err.code == 404 else ". Try again later."
         raise SimError(f"GitHub answered with error {err.code}{why}") from None
     except (OSError, http.client.HTTPException) as err:  # no network, DNS, a timeout, a dropped or cut-off answer
         reason, _ = sealed_sim.net_error(err)
@@ -76,15 +78,27 @@ def https(url):
     return isinstance(url, str) and url.startswith("https://")
 
 
+class HttpsRedirects(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect only to an https URL, at every hop, so no answer comes through an http one."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not https(newurl):
+            fp.close()
+            raise SimError("GitHub sent the app on to an address that isn't https, so the app stopped there.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+OPENER = urllib.request.build_opener(HttpsRedirects)  # in place of urlopen's, which follows a redirect to http too
+
+
 def check():
     """Ask GitHub for the latest release. Returns the app's version and the release, or None for the release when it
     isn't newer than the app. Raises SimError when the check fails."""
     current = app_version()
-    with github_errors():
-        try:
-            answer = sealed_sim.http_json(LATEST, timeout=TIMEOUT)
-        except ValueError:  # not JSON, or not UTF-8
-            raise SimError(STRANGE) from None
+    try:
+        answer = json.loads(b"".join(chunks(LATEST)))
+    except ValueError:  # not JSON, or not UTF-8
+        raise SimError(STRANGE) from None
     try:
         tag = answer["tag_name"]
         match = TAG.fullmatch(tag) if isinstance(tag, str) else None
@@ -104,10 +118,8 @@ def check():
 
 
 def chunks(url):
-    """The file at an https URL from GitHub's answer, a piece at a time."""
-    with github_errors(), urllib.request.urlopen(url, timeout=TIMEOUT) as response:
-        if not https(response.url):  # redirected away from https
-            raise SimError(STRANGE)
+    """The answer at an https URL, a piece at a time. It comes only through https URLs, whatever the redirects."""
+    with github_errors(), OPENER.open(url, timeout=TIMEOUT) as response:
         while chunk := response.read(1 << 20):
             yield chunk
 
@@ -135,7 +147,7 @@ def download(release):
     SHA256SUMS. Returns its path. A file that doesn't match is deleted, with its folder, and nothing runs."""
     if not release.sums:
         raise SimError(f"The release has no {SUMS}, so the app can't check a download. Nothing was downloaded.")
-    # shortcut: SHA256SUMS is read whole; GitHub serves a few hundred bytes. Cap it if files ever come from elsewhere.
+    # shortcut: SHA256SUMS, like the check's answer, is read whole; GitHub's are a few KB. Cap them if that changes.
     expected = checksum(b"".join(chunks(release.sums)), release.file)
     folder = Path(tempfile.mkdtemp(prefix="mtg-sim-update-"))
     path = folder / release.file  # our own name for it, not one from the answer
@@ -155,8 +167,11 @@ def download(release):
 
 
 def start_installer(path):
-    """Start the downloaded Windows installer, with list args and never a shell."""
-    subprocess.Popen([str(path)])
+    """Start the downloaded Windows installer, with list args and never a shell, and without the API key: a copy of
+    the app's environment less ANTHROPIC_API_KEY, so the app keeps its own."""
+    env = os.environ.copy()
+    env.pop("ANTHROPIC_API_KEY", None)
+    subprocess.Popen([str(path)], env=env)
 
 
 def apt_command(path):
