@@ -417,11 +417,17 @@ class MainWindow(QMainWindow):
     def open_settings(self):
         had_key = has_key()
         dialog = SettingsDialog(self.new_settings, self)
-        # Its page then has Build again, the chat and the notices as they are with the key or without it.
-        dialog.finished.connect(lambda: self.page and has_key() != had_key and self.open_matchup(self.page.path))
+        dialog.finished.connect(lambda: self.page and has_key() != had_key and self.reopen_page())
         dialog.accepted.connect(lambda: self.list.refresh(self.matchup_folder()))
         dialog.accepted.connect(lambda: self.page and self.page.tests and self.page.tests.look_up())
         dialog.open()
+
+    def reopen_page(self):
+        """Open the matchup again, for Build again, the chat and the notices as they are with the key or without it. The
+        question being typed stays, and only in the field."""
+        draft = self.page.chat.question.toPlainText()
+        self.open_matchup(self.page.path)
+        self.page.chat.question.setPlainText(draft)
 
     def show_page(self, page):
         """Show a matchup's page, or with None the list."""

@@ -89,11 +89,11 @@ def status():
 
 
 def load():
-    """Read the saved key, when the app starts. Not with ANTHROPIC_API_KEY set: that key wins anyway, and the store
-    could ask for a password. If the store can't be read, status() says why."""
+    """Read the saved key, when the app starts. Also with ANTHROPIC_API_KEY set: that key is the one used, but the chat
+    must still take the saved one out of its text. So with ANTHROPIC_API_KEY set, a store's read must never ask for a
+    password: it may skip a locked store then. Credential Manager never asks. If the store can't be read, status()
+    says why."""
     global entered, note
-    if os.environ.get("ANTHROPIC_API_KEY"):
-        return
     try:
         entered = store.read()
     except OSError as error:
@@ -115,7 +115,10 @@ def save(new):
         store.write(new)
     except OSError as error:
         note = "A key is in use until you close the app. It isn't saved."
-        raise SimError(f"The key couldn't be saved: {error}. The app uses it only until you close it.")
+        used = "The app uses it only until you close it."
+        if os.environ.get("ANTHROPIC_API_KEY"):
+            used = "ANTHROPIC_API_KEY is set, so the app uses that key, not this one."
+        raise SimError(f"The key couldn't be saved: {error}. {used}")
 
 
 def remove():

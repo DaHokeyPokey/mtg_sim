@@ -46,9 +46,11 @@ def setUpModule():
     global app  # Qt needs the one QApplication to stay alive
     app = QApplication.instance() or QApplication([])
     look.apply(app)
-    # No test may reach the network or launch Forge.
-    for owner, name in ((sealed_sim, "http_json"), (sealed_sim.subprocess, "run"), (sealed_sim.subprocess, "Popen")):
-        refuse = mock.patch.object(owner, name, side_effect=AssertionError("tests must stub network and Forge calls"))
+    # No test may reach the network, launch Forge or use the system's key store.
+    refused = AssertionError("tests must stub network, Forge and key store calls")
+    for owner, name in ((sealed_sim, "http_json"), (sealed_sim.subprocess, "run"), (sealed_sim.subprocess, "Popen"),
+                        *((keystore.store, call) for call in ("read", "write", "delete"))):
+        refuse = mock.patch.object(owner, name, side_effect=refused)
         refuse.start()
         unittest.addModuleCleanup(refuse.stop)
 

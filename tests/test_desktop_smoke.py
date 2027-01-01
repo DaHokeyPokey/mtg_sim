@@ -40,6 +40,11 @@ class FailingSettings(QSettings):
 def setUpModule():
     global app  # Qt needs the one QApplication to stay alive
     app = QApplication.instance() or QApplication([])
+    # No test may use the system's key store: a test that needs one fakes it.
+    for call in "read", "write", "delete":
+        refuse = mock.patch.object(keystore.store, call, side_effect=AssertionError("tests must fake the key store"))
+        refuse.start()
+        unittest.addModuleCleanup(refuse.stop)
 
 
 class DesktopTest(unittest.TestCase):

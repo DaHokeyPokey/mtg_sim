@@ -19,7 +19,8 @@ from test_desktop_look import contrast, rgb  # noqa: E402
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt  # noqa: E402
 from PySide6.QtGui import QColor, QImage, QTextCursor, QTextDocument  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QApplication, QLabel, QProgressBar, QPushButton, QTextEdit, QWidget  # noqa: E402
+from PySide6.QtWidgets import (QApplication, QDialogButtonBox, QLabel, QProgressBar, QPushButton,  # noqa: E402
+                               QTextEdit, QWidget)
 
 import sealed_sim  # noqa: E402
 from desktop import chat_panel, look, matchups  # noqa: E402
@@ -206,6 +207,23 @@ class StatesTest(ChatTest):
     def test_with_the_key_there_is_no_notice(self):
         self.open_chat()
         self.assertFalse(any("No API key" in text for text in screens.texts(self.window)))
+
+    def test_a_question_being_typed_stays_when_the_key_is_removed_and_saved_again(self):
+        self.without_key()
+        screens.keystore.entered = screens.SETTINGS_KEY
+        self.open_chat(QUESTION, REPLY)
+        self.chat.question.setPlainText("Half a question")  # typed, not sent
+        for key, on in (("", False), (screens.SETTINGS_KEY, True)):  # Remove key, then Save key
+            self.window.settings_action.trigger()
+            settings = QApplication.activeModalWidget()
+            settings.new_key.setText(key)
+            (settings.save_key if key else settings.remove_key).click()
+            settings.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Cancel).click()
+            self.assertEqual((self.chat.question.toPlainText(), self.chat.question.isEnabled(),
+                              self.chat.send_button.isEnabled()), ("Half a question", on, on))
+        self.assertEqual((self.claude.requests, self.saved(self.path)), ([], [QUESTION, REPLY]))
+        self.assertEqual([file for file in self.dir.rglob("*") if file.is_file() and b"Half a" in file.read_bytes()],
+                         [])
 
     def test_with_the_key_from_settings_the_chat_is_on(self):
         self.without_key()
