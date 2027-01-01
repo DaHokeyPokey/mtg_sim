@@ -1,0 +1,193 @@
+name: Build
+
+on:
+  pull_request:
+    paths:
+      - "packaging/**"
+      - "desktop/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+  workflow_call: # release.yml builds the installer and the .deb for the tag with this workflow
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer push to a pull request replaces its run. A run by hand gets a group of its own (its run id).
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash # the same commands on Ubuntu and Windows
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      QT_QPA_PLATFORM: offscreen
+      MSYS_NO_PATHCONV: "1" # Git Bash passes /VERYSILENT, /D..., /v and /f on to Windows programs as they are, not as paths
+      # Where setup registers the app, under the AppId in packaging/mtg_sim.iss.
+      APP_KEY: 'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{683C6BA2-B52E-41DA-A740-0482848989B4}_is1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+      - name: Qt's system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libopengl0 libxkbcommon0 libfontconfig1 libdbus-1-3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Install PySide6 and PyInstaller from uv.lock
+        run: uv sync --locked --group build
+      - name: Build the app folder
+        run: uv run --no-sync pyinstaller --noconfirm packaging/mtg_sim.spec
+      - name: The fonts and their licenses are in it
+        run: ls dist/mtg_sim/_internal/desktop/fonts/{Cinzel,CormorantGaramond}{.ttf,-OFL.txt}
+      - name: The built app starts and ends by itself, offscreen
+        run: timeout 120 dist/mtg_sim/mtg_sim --self-test
+      - name: The version in pyproject.toml
+        run: |
+          version=$(python - <<'EOF'
+          import tomllib
+          with open("pyproject.toml", "rb") as f:
+              print(tomllib.load(f)["project"]["version"], end="")
+          EOF
+          )
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Build the installer
+        if: runner.os == 'Windows'
+        run: |
+          PATH="$PATH:/c/Program Files (x86)/Inno Setup 6" # where Inno Setup goes, if it isn't on the PATH
+          command -v iscc || choco install innosetup --version 6.4.3 --no-progress -y # if the runner image lacks it
+          iscc /DAppVersion="$VERSION" 'packaging\mtg_sim.iss'
+          iscc /DAppVersion=0.0.0 'packaging\mtg_sim.iss' # an older one, for the check that it's refused
+      - name: Install the older setup first
+        if: runner.os == 'Windows'
+        run: |
+          reg add 'HKCU\Software\mtg_sim\mtg_sim' /v ci-planted /d kept /f # a setting of the user's, which stays to the end
+          dist/mtg-sim-0.0.0-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+          reg query "$APP_KEY" /v DisplayVersion | grep -E "REG_SZ +0\.0\.0\s*$"
+      - name: Upgrade it to this version, and the installed app starts and ends by itself, offscreen
+        if: runner.os == 'Windows'
+        run: |
+          "dist/mtg-sim-$VERSION-setup.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+          reg query "$APP_KEY" /v DisplayVersion | grep -E "REG_SZ +$VERSION\s*$"
+          test -f "$(cygpath "$APPDATA")/Microsoft/Windows/Start Menu/Programs/Sealed deck sim.lnk"
+          timeout 120 "$(cygpath "$LOCALAPPDATA")/Programs/Sealed deck sim/mtg_sim.exe" --self-test
+      - name: Install it again over itself, and the app still starts
+        if: runner.os == 'Windows'
+        run: |
+          "dist/mtg-sim-$VERSION-setup.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+          timeout 120 "$(cygpath "$LOCALAPPDATA")/Programs/Sealed deck sim/mtg_sim.exe" --self-test
+      - name: An older setup refuses to replace it
+        if: runner.os == 'Windows'
+        run: |
+          code=0
+          dist/mtg-sim-0.0.0-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART || code=$?
+          if [ "$code" != 1 ]; then
+            echo "::error::The older setup ended with code $code, not 1 (refused)."
+            exit 1
+          fi
+          reg query "$APP_KEY" /v DisplayVersion | grep -E "REG_SZ +$VERSION\s*$"
+      - name: Setup refuses when the installed version is missing or can't be read
+        if: runner.os == 'Windows'
+        run: |
+          refused() { # the older setup and this one
+            for setup in dist/mtg-sim-0.0.0-setup.exe "dist/mtg-sim-$VERSION-setup.exe"; do
+              code=0
+              "$setup" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART || code=$?
+              if [ "$code" != 1 ]; then
+                echo "::error::$setup ended with code $code, not 1 (refused)."
+                exit 1
+              fi
+            done
+          }
+          exe="$(cygpath "$LOCALAPPDATA")/Programs/Sealed deck sim/mtg_sim.exe"
+          touch -d @946684800 "$exe" # both setups hold the same file: a setup that went ahead would change its time
+          reg delete "$APP_KEY" /v DisplayVersion /f
+          refused
+          if reg query "$APP_KEY" /v DisplayVersion; then
+            echo "::error::A setup registered a version."
+            exit 1
+          fi
+          reg add "$APP_KEY" /v DisplayVersion /d not-a-version /f
+          refused
+          reg query "$APP_KEY" /v DisplayVersion | grep -E "REG_SZ +not-a-version\s*$"
+          reg add "$APP_KEY" /v DisplayVersion /d "$VERSION" /f
+          if [ "$(stat -c %Y "$exe")" != 946684800 ]; then
+            echo "::error::A setup replaced the installed app."
+            exit 1
+          fi
+      - name: The uninstaller removes the app and leaves the user's settings
+        if: runner.os == 'Windows'
+        run: |
+          app="$(cygpath "$LOCALAPPDATA")/Programs/Sealed deck sim"
+          "$app/unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+          for second in $(seq 60); do # it may return while its copy in TEMP is still removing the files
+            [ -e "$app/mtg_sim.exe" ] || break
+            sleep 1
+          done
+          test ! -e "$app/mtg_sim.exe"
+          reg query 'HKCU\Software\mtg_sim\mtg_sim' /v ci-planted | grep -E "REG_SZ +kept\s*$"
+      - name: Keep the installer for release.yml
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer
+          path: dist/mtg-sim-${{ env.VERSION }}-setup.exe
+          if-no-files-found: error
+      - name: Build the .deb
+        if: runner.os == 'Linux'
+        run: |
+          for version in "$VERSION" 0.0.0; do # and an older one, to upgrade from
+            root="build/deb/$version"
+            mkdir -p "$root/DEBIAN" "$root/opt" "$root/usr/bin" "$root/usr/share/applications"
+            sed "s/@VERSION@/$version/" packaging/deb/control > "$root/DEBIAN/control"
+            cp -a dist/mtg_sim "$root/opt/mtg-sim"
+            ln -s /opt/mtg-sim/mtg_sim "$root/usr/bin/mtg-sim"
+            cp packaging/deb/mtg-sim.desktop "$root/usr/share/applications/"
+            dpkg-deb --root-owner-group --build "$root" "dist/mtg-sim_${version}_amd64.deb"
+          done
+      - name: Install the older .deb first
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p ~/.config/mtg_sim
+          printf '[General]\nci-planted=kept\n' > ~/.config/mtg_sim/mtg_sim.conf # a setting of the user's, which stays to the end
+          sudo apt-get install -y ./dist/mtg-sim_0.0.0_amd64.deb
+          test "$(dpkg-query -W -f='${Version}' mtg-sim)" = 0.0.0
+      - name: Upgrade the .deb to this version, and the installed app starts and ends by itself, offscreen
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y "./dist/mtg-sim_${VERSION}_amd64.deb"
+          test "$(dpkg-query -W -f='${Version}' mtg-sim)" = "$VERSION"
+          test "$(command -v mtg-sim)" = /usr/bin/mtg-sim
+          test -f /usr/share/applications/mtg-sim.desktop
+          timeout 120 mtg-sim --self-test
+      - name: Removing the .deb removes the app and leaves the user's settings
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get remove -y mtg-sim
+          test ! -e /opt/mtg-sim
+          test ! -L /usr/bin/mtg-sim
+          test ! -e /usr/share/applications/mtg-sim.desktop
+          grep -Fx ci-planted=kept ~/.config/mtg_sim/mtg_sim.conf
+      - name: Keep the .deb for release.yml
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deb
+          path: dist/mtg-sim_${{ env.VERSION }}_amd64.deb
+          if-no-files-found: error

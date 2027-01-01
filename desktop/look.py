@@ -10,6 +10,7 @@ from PySide6.QtGui import (QAccessible, QAccessibleAnnouncementEvent, QColor, QF
 from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QLabel, QStyle, QStyleOptionButton, QWidget
 
 FONTS = Path(__file__).parent / "fonts"
+FAMILIES = ("Cinzel", "Cormorant Garamond")  # the fonts in FONTS, by the names the stylesheet and Heading use
 
 # Every color in the app is in these two tables.
 COLORS = {
@@ -163,9 +164,9 @@ QLabel[look="mana"] {
 
 
 def apply(app):
-    """Give the app its look. A font that can't load isn't an error: Qt then uses a system font."""
-    for file in FONTS.glob("*.ttf"):
-        QFontDatabase.addApplicationFont(str(file))
+    """Give the app its look, and return the ids of the fonts from FONTS, -1 for one that didn't load. A font that
+    can't load isn't an error: Qt then uses a system font."""
+    font_ids = [QFontDatabase.addApplicationFont(str(file)) for file in FONTS.glob("*.ttf")]
     app.setStyle("Fusion")  # the same on every platform, where the native one would draw its own focus marks
     app.styleHints().setColorScheme(Qt.ColorScheme.Dark)  # also gives the windows a dark title bar
     palette, role = QPalette(), QPalette.ColorRole
@@ -178,6 +179,7 @@ def apply(app):
         palette.setColor(QPalette.ColorGroup.Disabled, each, QColor(COLORS["secondary"]))  # also in a field's menu
     app.setPalette(palette)
     app.setStyleSheet(STYLESHEET)
+    return font_ids
 
 
 class Heading(QLabel):

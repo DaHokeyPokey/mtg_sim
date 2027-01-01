@@ -47,6 +47,10 @@ __pycache__/
 # The desktop app's uv environment
 .venv/
 
+# PyInstaller's output (packaging/mtg_sim.spec)
+/build/
+/dist/
+
 # Logs and temporary files
 *.log
 logs/

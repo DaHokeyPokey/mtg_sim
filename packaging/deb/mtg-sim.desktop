@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Sealed deck sim
+Exec=mtg-sim
+Icon=applications-games
+Terminal=false
+Categories=Game;CardGame;

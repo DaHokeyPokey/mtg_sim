@@ -1242,7 +1242,9 @@ class CardLookupTest(TempDirTest):
                 pool = json.loads((run / "pools.json").read_text(encoding="utf-8"))["mine"]
                 self.assertEqual(sealed_sim.validate_deck({"main": main}, pool), [])
                 sealed_sim.write_decks({"my_decks": [{"name": "Tempo", "main": main}], "opponent_decks": []}, run)
-                self.assertIn("\n1 Delver of Secrets\n", (run / "decks" / "me1_tempo.dck").read_text(encoding="utf-8"))
+                # The listing, so the name's case matters on Windows too
+                self.assertEqual([file.name for file in (run / "decks").iterdir()], ["me1_Tempo.dck"])
+                self.assertIn("\n1 Delver of Secrets\n", (run / "decks" / "me1_Tempo.dck").read_text(encoding="utf-8"))
 
     def warnings(self):
         return [line for line in self.out.getvalue().splitlines() if "WARNING" in line]
@@ -1787,9 +1789,11 @@ class KillTreeTest(unittest.TestCase):
         for root, taskkill in ((r"D:\Win", r"D:\Win\System32\taskkill.exe"),
                                (None, r"C:\Windows\System32\taskkill.exe")):
             with self.subTest(SystemRoot=root):
+                # CREATE_NO_WINDOW (0x08000000), so the built app, which has no console, doesn't open one.
                 self.assertEqual(self.kill_tree(windows=True, system_root=root), [
                     mock.call.run([taskkill, "/F", "/T", "/PID", "4321"], stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL, timeout=sealed_sim._DRAIN_SECS),
+                                  stderr=subprocess.DEVNULL, timeout=sealed_sim._DRAIN_SECS,
+                                  creationflags=0x08000000),
                     mock.call.proc.kill()])
 
     def test_windows_taskkill_missing_or_stuck_raises_nothing_and_still_kills_the_launch(self):
@@ -1983,17 +1987,27 @@ class RunBatchResumeTest(TempDirTest):
                     readings = iter([0, deadline - 1, deadline + 1])
                     clock = types.SimpleNamespace(time=itertools.count(0, wall_jump).__next__,
                                                   monotonic=lambda: next(readings, deadline + 1))
-                    with mock.patch.object(sealed_sim, "time", clock):
+                    with mock.patch.object(sealed_sim, "time", clock), \
+                            mock.patch.object(sealed_sim, "_WINDOWS", False):
                         self.run_batch(game_timeout=game_timeout, fresh=True, script=script)
                     proc = self.launches[0]
                     self.assertIsInstance(proc.cmd, list)
                     # Its own session on Mac/Linux, so kill_tree can end its process group (Windows ignores it).
                     self.assertEqual(proc.kwargs, {"cwd": self.dir, "stdout": subprocess.PIPE,
                                                    "stderr": subprocess.PIPE, "text": True, "errors": "replace",
-                                                   "start_new_session": True})
+                                                   "start_new_session": True, "creationflags": 0})
                     # Still running a second before the deadline, killed a second after: two waits, then the drain.
                     assert_wait_budgets(self, proc)
                     self.assertEqual(len(proc.timeouts), 3, proc.timeouts)
+
+    def test_forge_opens_no_console_window_on_windows(self):
+        # CREATE_NO_WINDOW (0x08000000): the built app has no console, so each batch would otherwise open one.
+        with mock.patch.object(sealed_sim, "_WINDOWS", True):
+            self.run_batch(fresh=True)
+        self.assertEqual(self.launches[0].kwargs, {"cwd": self.dir, "stdout": subprocess.PIPE,
+                                                   "stderr": subprocess.PIPE, "text": True, "errors": "replace",
+                                                   "start_new_session": True, "creationflags": 0x08000000})
+        self.assertEqual(self.result[1:3], ({1: self.GAMES, 2: 0}, 0))  # Forge's output still read through the pipe
 
     def test_timed_out_batch_is_killed_and_logged_with_its_output(self):
         def script(proc):
