@@ -12,8 +12,10 @@ from unittest import mock
 os.environ["QT_QPA_PLATFORM"] = "offscreen"  # before any Qt import: no test may open a real window
 
 try:
-    from PySide6.QtCore import QPoint, QSettings, Qt
-    from PySide6.QtGui import QAccessible, QColor, QFont, QFontDatabase, QFontInfo, QPalette, QTextDocument
+    from PySide6.QtCore import QBuffer, QByteArray, QPoint, QSettings, Qt
+    from PySide6.QtGui import (QAccessible, QColor, QFont, QFontDatabase, QFontInfo, QImage, QImageReader, QPainter,
+                               QPalette, QTextDocument)
+    from PySide6.QtSvg import QSvgRenderer
     from PySide6.QtWidgets import (QApplication, QComboBox, QDialogButtonBox, QLabel, QLineEdit, QListWidget,
                                    QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QTableWidget,
                                    QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
@@ -202,6 +204,31 @@ class LookTest(unittest.TestCase):
         # every color in the app is in look.COLORS, the icon's too
         self.assertLessEqual(set(re.findall(r"#[0-9a-f]{6}", look.ICON.read_text(encoding="utf-8"))),
                              set(look.COLORS.values()))
+
+    def test_the_windows_ico_drawn_from_the_icon_holds_every_size(self):
+        sizes = (16, 24, 32, 48, 256)
+        ico = runpy.run_path(str(ROOT / "packaging" / "ico.py"))["ico"]  # by path, as packaging/mtg_sim.spec does
+        renderer, pngs = QSvgRenderer(str(look.ICON)), {}
+        for size in sizes:  # drawn as the spec draws them
+            image = QImage(size, size, QImage.Format.Format_ARGB32)
+            image.fill(0)
+            painter = QPainter(image)
+            renderer.render(painter)
+            painter.end()
+            buffer = QBuffer()
+            buffer.open(QBuffer.OpenModeFlag.WriteOnly)
+            self.assertTrue(image.save(buffer, "PNG"))
+            pngs[size] = bytes(buffer.data())
+        data = QByteArray(ico(pngs))
+        buffer = QBuffer(data)
+        buffer.open(QBuffer.OpenModeFlag.ReadOnly)
+        reader, drawn = QImageReader(buffer, b"ico"), []  # Qt's own .ico reader
+        for index in range(reader.imageCount()):
+            reader.jumpToImage(index)
+            image = reader.read()
+            visible = any(image.pixelColor(x, y).alpha() for x in range(image.width()) for y in range(image.height()))
+            drawn.append((image.width(), image.height(), visible))
+        self.assertEqual(drawn, [(size, size, True) for size in sizes])
 
     def test_heading_digits_are_full_height_cormorant(self):
         heading = look.Heading("Week 16: 4 decks")

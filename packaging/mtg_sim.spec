@@ -31,6 +31,8 @@ if sys.platform == "win32":  # the icon of the .exe, its Start menu entry and it
     # by path, from any folder: "import packaging" would get the packaging library that PyInstaller uses
     ico = runpy.run_path(str(Path(SPECPATH) / "ico.py"))["ico"]
     renderer, pngs = QSvgRenderer(str(ICON)), {}
+    if not renderer.isValid():
+        sys.exit(f"The app's icon couldn't be read from {ICON}.")
     for size in (16, 24, 32, 48, 256):  # the sizes Windows shows
         image = QImage(size, size, QImage.Format.Format_ARGB32)
         image.fill(0)  # transparent around the rounded corners
@@ -39,7 +41,8 @@ if sys.platform == "win32":  # the icon of the .exe, its Start menu entry and it
         painter.end()
         buffer = QBuffer()
         buffer.open(QBuffer.OpenModeFlag.WriteOnly)
-        image.save(buffer, "PNG")
+        if not image.save(buffer, "PNG"):
+            sys.exit(f"The app's icon couldn't be written as a {size} px PNG.")
         pngs[size] = bytes(buffer.data())
     icon = str(Path(DISTPATH) / "mtg_sim.ico")  # next to the app folder, not in it: the .exe holds it
     Path(icon).write_bytes(ico(pngs))

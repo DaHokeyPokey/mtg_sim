@@ -160,6 +160,13 @@ class AppIconTest(unittest.TestCase):
         # shapes that Qt's SVG renderer draws, and no raster image, text, filter, mask or style sheet
         self.assertLessEqual(tags, {"svg", "defs", "linearGradient", "stop", "rect", "path", "circle"})
 
+    def test_the_icon_and_the_ico_drawn_from_it_are_all_rights_reserved_and_the_app_does_not_carry_the_notice(self):
+        notice = read("desktop/mtg-sim-LICENSE.txt")  # named like the fonts' *-OFL.txt
+        for words in "desktop/mtg-sim.svg", "dist/mtg_sim.ico", "every image drawn from it", \
+                "Copyright 2027 DaHokeyPokey. All rights reserved. Distributed only with this app.":
+            self.assertIn(words, notice)
+        self.assertNotIn("mtg-sim-LICENSE", read("packaging/mtg_sim.spec"))  # the built app carries only what it uses
+
     def test_the_ico_holds_each_png_with_its_size(self):
         ico = runpy.run_path(str(ROOT / "packaging" / "ico.py"))["ico"]
         pngs = {16: b"\x89PNG sixteen", 48: b"\x89PNG forty-eight", 256: b"\x89PNG two hundred and fifty-six"}
@@ -182,6 +189,12 @@ class AppIconTest(unittest.TestCase):
                       'ico = runpy.run_path(str(Path(SPECPATH) / "ico.py"))["ico"]',
                       "for size in (16, 24, 32, 48, 256)", "icon=icon"):
             self.assertIn(words, spec)
+        # a build stops with a plain message, rather than give the .exe and setup a blank or broken icon
+        BuildWorkflowTest.assert_in_order(self, spec, "if not renderer.isValid():\n",
+                                          '''sys.exit(f"The app's icon couldn't be read from {ICON}.")''',
+                                          'if not image.save(buffer, "PNG"):\n',
+                                          '''sys.exit(f"The app's icon couldn't be written as a {size} px PNG.")''',
+                                          'Path(DISTPATH) / "mtg_sim.ico"')
         self.assertLess(spec.index('if sys.platform == "win32"'), spec.index('Path(DISTPATH) / "mtg_sim.ico"'))  # Windows only
 
 
@@ -417,6 +430,10 @@ class ReadmeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.readme = read("README.md")
+
+    def test_the_desktop_app_section_says_the_icon_is_original_and_all_rights_reserved(self):
+        self.assertIn("The app's icon (`desktop/mtg-sim.svg`) is original, all rights reserved, with its notice in "
+                      "`desktop/mtg-sim-LICENSE.txt`.", heading(self.readme, "Desktop app"))
 
     def test_the_install_section_covers_smartscreen_java_and_forge(self):
         install = heading(self.readme, "Install on Windows")

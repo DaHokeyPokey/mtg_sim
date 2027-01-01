@@ -80,7 +80,7 @@ A matchup is a folder in the matchup folder, named after it, with the same files
 python sealed_sim.py sim --out "<matchup folder>/Week 6" --forge <path to Forge jar> --games 1000
 ```
 
-The app's two fonts, Cinzel and Cormorant Garamond, are included under the SIL Open Font License (`desktop/fonts`).
+The app's two fonts, Cinzel and Cormorant Garamond, are included under the SIL Open Font License (`desktop/fonts`). The app's icon (`desktop/mtg-sim.svg`) is original, all rights reserved, with its notice in `desktop/mtg-sim-LICENSE.txt`.
 
 ### Install on Windows
 
