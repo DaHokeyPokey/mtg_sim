@@ -232,6 +232,44 @@ class BuildWorkflowTest(unittest.TestCase):
         self.assertIn("path: dist/mtg-sim-${{ env.VERSION }}-setup.exe\n", keep)
         self.assertIn("if-no-files-found: error", keep)
 
+    def test_the_windows_job_upgrades_the_older_app_while_it_is_open(self):
+        # README: setup "offers to close the app if it's open"; the in-app update (#85) starts setup and then closes.
+        step = self.step("Setup closes the older app when it's open and upgrades it")
+        at = self.steps.index(step)
+        self.assertLess(self.steps.index(self.step("The uninstaller removes the app and leaves the user's settings")), at)
+        self.assertLess(at, self.steps.index(self.step("Keep the installer for release.yml")))
+        self.assertIn("if: runner.os == 'Windows'\n", step)
+
+        [older] = re.findall(r".*mtg-sim-0\.0\.0-setup\.exe.*", step)
+        [upgrade] = re.findall(r".*mtg-sim-\$env:VERSION-setup\.exe.*", step)
+        for flag in "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART":
+            self.assertIn(flag, older)
+        for flag in "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/LOG=":
+            self.assertIn(flag, upgrade)  # /CLOSEAPPLICATIONS: the user's "close the apps" on setup's page
+
+        # The installed app, with a real window: QT_QPA_PLATFORM is dropped for it alone, so the self-test stays offscreen.
+        self.assertIn(r"$env:LOCALAPPDATA\Programs\Sealed deck sim\mtg_sim.exe", step)
+        self.assertRegex(step, r"\.Environment\.Remove\('QT_QPA_PLATFORM'\)")
+        self.assertNotIn("$env:QT_QPA_PLATFORM", step)
+
+        checks = [re.escape(older), r"\.Environment\.Remove\('QT_QPA_PLATFORM'\)", r"MainWindowHandle",  # open, then setup
+                  re.escape(upgrade), r"\$code -ne 0", r"-not \$app\.HasExited",  # the PID this step started has ended
+                  r"LastWriteTimeUtc -eq \$planted",  # setup replaced the app's file
+                  r"DisplayVersion[\s\S]*?-ne \$env:VERSION", r"'--self-test'"]
+        at = 0
+        for check in checks:  # each one after the one before
+            found = re.compile(check).search(step, at)
+            self.assertIsNotNone(found, check)
+            at = found.end()
+
+        # No wait without a time limit, and the app this step started is stopped whatever happens.
+        self.assertTrue(all(re.findall(r"WaitForExit\((.*?)\)", step)))
+        self.assertTrue(all(seconds.isdigit() for seconds in re.findall(r"Wait-Until\s+(\S+)", step)))
+        self.assertNotRegex(step, r"-Wait\b|Wait-Process(?!.*-Timeout)")
+        self.assertRegex(step, r"(?s)\} finally \{.*\$app.*\.Kill\(")
+        self.assertRegex(step, r"Get-Content \$log")  # setup's log, when the step fails
+        self.assertIn("::error::", step)
+
     def test_the_ubuntu_job_installs_upgrades_and_removes_the_deb(self):
         names = ["Build the .deb", "Install the older .deb first",
                  "Upgrade the .deb to this version, and the installed app starts and ends by itself, offscreen",
@@ -332,6 +370,17 @@ class ReadmeTest(unittest.TestCase):
         self.assertIn("`mtg_sim.exe`", sentence)  # CI checks that file, not all of the app's files
         self.assertNotIn("files", sentence)
         self.assertIn("still has its value", sentence)
+
+    def test_the_ci_section_claims_what_the_upgrade_with_the_app_open_checks_after_the_uninstall(self):
+        sentences = heading(self.readme, "Continuous integration").split(". ")
+        [sentence] = [s for s in sentences if "while it's open" in s]
+        for words in ("`0.0.0` setup again", "with a window", "the app it opened has closed", "`mtg_sim.exe` was replaced",
+                      "the new version is registered", "`--self-test`"):
+            self.assertIn(words, sentence)
+        self.assertNotIn("files", sentence)  # CI checks that file, not all of the app's files
+        [uninstall] = [s for s in sentences if "uninstalls" in s]
+        self.assertLess(sentences.index(uninstall), sentences.index(sentence))  # the job's order
+        self.assertFalse(uninstall.startswith("Last"))
 
     def test_the_ubuntu_install_section_covers_the_versions_apt_java_and_forge(self):
         install = heading(self.readme, "Install on Ubuntu")
