@@ -54,13 +54,14 @@ class KeyTest(unittest.TestCase):
     def setUp(self):
         self.store = FakeStore()
         for p in (mock.patch.object(keystore, "store", self.store), mock.patch.object(keystore, "entered", ""),
-                  mock.patch.object(keystore, "note", ""), mock.patch.dict(os.environ)):
+                  mock.patch.object(keystore, "saved", ""), mock.patch.object(keystore, "note", ""),
+                  mock.patch.dict(os.environ)):
             p.start()
             self.addCleanup(p.stop)
         os.environ.pop("ANTHROPIC_API_KEY", None)
 
     def restart(self):
-        keystore.entered, keystore.note = "", ""
+        keystore.entered, keystore.saved, keystore.note = "", "", ""
         keystore.load()
 
     def save(self, key):
@@ -142,6 +143,27 @@ class KeyTest(unittest.TestCase):
             self.assertEqual(self.save(FAKE_KEY), f"The key couldn't be saved: {why}. ANTHROPIC_API_KEY is set, so the "
                                                   "app uses that key, not this one.")
             self.assertEqual(keystore.key(), ENV_KEY)
+
+    def test_a_failed_replacement_keeps_the_saved_key_known_and_remove_forgets_it(self):
+        self.store.saved = FAKE_KEY
+        self.restart()
+        self.store.error = OSError("the keyring is locked")  # before it changes anything
+        self.save("sk-ant-fake-new-key")
+        # The store still has the old key, so the chat must take it out too: the next start uses it.
+        self.assertEqual((keystore.key(), keystore.saved, self.store.saved),
+                         ("sk-ant-fake-new-key", FAKE_KEY, FAKE_KEY))
+        self.store.error = None
+        self.save("sk-ant-fake-new-key")
+        self.assertEqual((keystore.saved, self.store.saved), ("sk-ant-fake-new-key", "sk-ant-fake-new-key"))
+        keystore.remove()
+        self.assertEqual((keystore.key(), keystore.saved, self.store.saved), ("", "", ""))
+
+    def test_a_store_that_cant_be_read_with_the_environments_key_set_leaves_that_key_in_use(self):
+        os.environ["ANTHROPIC_API_KEY"] = ENV_KEY
+        self.store.saved, self.store.error = FAKE_KEY, OSError("the keyring is locked")
+        self.restart()
+        self.assertEqual(keystore.key(), ENV_KEY)
+        self.assertEqual(keystore.status(), "ANTHROPIC_API_KEY is set, so the app uses that key, not one saved here.")
 
     def test_a_store_that_cant_be_read_at_the_start_says_so(self):
         self.store.saved, self.store.error = FAKE_KEY, OSError("the keyring is locked")

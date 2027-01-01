@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FAKE_KEY = "sk-ant-fake-key-for-tests"
 SETTINGS_KEY = f"{FAKE_KEY}-from-settings"  # starts with the other one: whichever is taken out first, none of it stays
 SAVED_KEY = "sk-ant-fake-saved-key-for-tests"  # nothing like FAKE_KEY, so a part of it can't hide the other
+NEW_KEY = "sk-ant-fake-new-key-for-tests"  # nothing like those two either
 CHANGED = "Something else moved or changed this matchup's chat.json, for example another window of the app."
 QUESTION = {"role": "user", "text": "Why is Pacifism in?"}
 REPLY = {"role": "assistant", "text": "It's **cheap** removal."}
@@ -101,7 +102,8 @@ class ChatsTest(unittest.TestCase):
                   mock.patch.object(sealed_sim, "time", mock.Mock()),  # its sleeps
                   mock.patch.object(sys, "stdout", io.StringIO()),
                   mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": FAKE_KEY}),
-                  mock.patch.object(keystore, "entered", "")):  # none from Settings
+                  mock.patch.object(keystore, "entered", ""), mock.patch.object(keystore, "saved", ""),
+                  mock.patch.object(keystore, "note", "")):  # none from Settings
             p.start()
             self.addCleanup(p.stop)
 
@@ -502,22 +504,42 @@ class AskTest(ChatsTest):
         self.assertEqual((SETTINGS_KEY in json.dumps(body), headers["x-api-key"]), (False, SETTINGS_KEY))
         self.assertEqual(chats.read_chat(self.path)[0]["text"], "Is [removed] my key?")
 
+    def assert_taken_out(self, keys, used):
+        """Each of the keys is gone from what the chat shows, saves and sends. used is the key the request went with."""
+        words, removed = " ".join(keys), " ".join(["[removed]"] * len(keys))
+        self.save({"role": "user", "text": f"Old {words}?"}, {"role": "assistant", "text": f"Reply {words}."})
+        self.answer = lambda: {"content": [{"type": "text", "text": f"Keys {words}."}]}
+        old = chats.read_chat(self.path)
+        question = {"role": "user", "text": chats.clean_question(f"New {words}?")}
+        reply, _ = self.ask(*old, question)
+        self.assertEqual([message["text"] for message in old] + [question["text"], reply],
+                         [f"Old {removed}?", f"Reply {removed}.", f"New {removed}?", f"Keys {removed}."])
+        (_, body, headers), = self.requests
+        self.assertEqual(headers["x-api-key"], used)
+        for key in keys:
+            self.assertNotIn(key, json.dumps(body) + self.file.read_text(encoding="utf-8"))
+
+    def start_then_fail_to_replace(self):
+        """As the app starts with SAVED_KEY in the store, then can't save NEW_KEY over it."""
+        store = mock.Mock(**{"read.return_value": SAVED_KEY, "write.side_effect": OSError("the keyring is locked")})
+        with mock.patch.object(keystore, "store", store):
+            keystore.load()
+            with self.assertRaises(SimError):
+                keystore.save(NEW_KEY)
+
     def test_after_a_start_with_a_saved_key_and_the_environments_neither_is_shown_saved_or_sent(self):
         with mock.patch.object(keystore, "store", mock.Mock(**{"read.return_value": SAVED_KEY})):
             keystore.load()  # as the app starts, with FAKE_KEY in the environment
-        both = f"{FAKE_KEY} {SAVED_KEY}"
-        self.save({"role": "user", "text": f"Old {both}?"}, {"role": "assistant", "text": f"Reply {both}."})
-        self.answer = lambda: {"content": [{"type": "text", "text": f"Keys {both}."}]}
-        old = chats.read_chat(self.path)
-        question = {"role": "user", "text": chats.clean_question(f"New {both}?")}
-        reply, _ = self.ask(*old, question)
-        self.assertEqual([message["text"] for message in old] + [question["text"], reply],
-                         [f"{words} [removed] [removed]{end}" for words, end in
-                          (("Old", "?"), ("Reply", "."), ("New", "?"), ("Keys", "."))])
-        (_, body, headers), = self.requests
-        self.assertEqual(headers["x-api-key"], FAKE_KEY)
-        for key in FAKE_KEY, SAVED_KEY:
-            self.assertNotIn(key, json.dumps(body) + self.file.read_text(encoding="utf-8"))
+        self.assert_taken_out([FAKE_KEY, SAVED_KEY], FAKE_KEY)
+
+    def test_after_a_failed_replacement_the_saved_key_the_new_one_and_the_environments_are_taken_out(self):
+        self.start_then_fail_to_replace()
+        self.assert_taken_out([FAKE_KEY, SAVED_KEY, NEW_KEY], FAKE_KEY)
+
+    def test_after_a_failed_replacement_without_the_environments_key_the_new_one_is_used_and_both_taken_out(self):
+        os.environ.pop("ANTHROPIC_API_KEY")  # setUp's patch puts the environment back
+        self.start_then_fail_to_replace()
+        self.assert_taken_out([SAVED_KEY, NEW_KEY], NEW_KEY)
 
     def test_the_environments_key_and_the_one_from_settings_are_both_taken_out(self):
         keystore.entered = SETTINGS_KEY

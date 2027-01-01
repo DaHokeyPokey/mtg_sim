@@ -131,7 +131,8 @@ class ScreensTest(unittest.TestCase):
         self.opp.write_text("1 Shock\n", encoding="utf-8")
         self.build = FakeBuild()
         for key in (mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": FAKE_KEY}),
-                    mock.patch.object(keystore, "entered", ""), mock.patch.object(keystore, "note", ""),
+                    mock.patch.object(keystore, "entered", ""), mock.patch.object(keystore, "saved", ""),
+                    mock.patch.object(keystore, "note", ""),
                     mock.patch.object(keystore, "store", mock.Mock())):  # never the real Credential Manager or keyring
             key.start()
             self.addCleanup(key.stop)

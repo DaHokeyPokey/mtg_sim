@@ -23,10 +23,10 @@ CHANGED = "Something else moved or changed this matchup's chat.json, for example
 
 
 def without_key(text):
-    """Text without the API keys, ANTHROPIC_API_KEY's and the one from Settings, should one have been pasted in
-    somewhere. All text that gets into the chat comes through here: questions, replies, errors, and what the matchup's
-    files say."""
-    keys = {os.environ.get("ANTHROPIC_API_KEY", "").strip(), keystore.entered} - {""}
+    """Text without the API keys, ANTHROPIC_API_KEY's, the one from Settings and the one the store has, should one have
+    been pasted in somewhere. All text that gets into the chat comes through here: questions, replies, errors, and what
+    the matchup's files say."""
+    keys = {os.environ.get("ANTHROPIC_API_KEY", "").strip(), keystore.entered, keystore.saved} - {""}
     for key in sorted(keys, key=len, reverse=True):  # the longer first: it can hold the other one
         text = text.replace(key, "[removed]")
     return text

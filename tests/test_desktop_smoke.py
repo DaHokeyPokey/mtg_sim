@@ -56,7 +56,7 @@ class DesktopTest(unittest.TestCase):
         self.settings_class = QSettings
         self.store = mock.Mock(**{"read.return_value": ""})  # never the real Credential Manager or keyring
         for p in (mock.patch.object(keystore, "store", self.store), mock.patch.object(keystore, "entered", ""),
-                  mock.patch.object(keystore, "note", "")):
+                  mock.patch.object(keystore, "saved", ""), mock.patch.object(keystore, "note", "")):
             p.start()
             self.addCleanup(p.stop)
         self.open_window()

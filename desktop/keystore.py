@@ -11,6 +11,7 @@ import sys
 from sealed_sim import SimError
 
 entered = ""  # the key from Settings that the app uses: saved, or for this session only. "" if there is none
+saved = ""  # what the store has, as far as the app knows: the next start uses it. The chat takes it out of its text too
 note = ""  # what Settings says when the store failed, "" if it didn't
 
 
@@ -93,9 +94,9 @@ def load():
     must still take the saved one out of its text. So with ANTHROPIC_API_KEY set, a store's read must never ask for a
     password: it may skip a locked store then. Credential Manager never asks. If the store can't be read, status()
     says why."""
-    global entered, note
+    global entered, saved, note
     try:
-        entered = store.read()
+        entered = saved = store.read()
     except OSError as error:
         note = f"The saved key couldn't be read: {error}."
 
@@ -103,7 +104,7 @@ def load():
 def save(new):
     """Use a typed or pasted key from now on, and save it. SimError if it can't be a key: then nothing changes. SimError
     too if the store can't save it: then the app uses it until it closes."""
-    global entered, note
+    global entered, saved, note
     new = new.strip()
     if not new:
         raise SimError("Paste the key first.")
@@ -119,13 +120,14 @@ def save(new):
         if os.environ.get("ANTHROPIC_API_KEY"):
             used = "ANTHROPIC_API_KEY is set, so the app uses that key, not this one."
         raise SimError(f"The key couldn't be saved: {error}. {used}")
+    saved = new
 
 
 def remove():
     """Delete the saved key, and stop using the one from Settings. SimError if the store can't: then nothing changes."""
-    global entered, note
+    global entered, saved, note
     try:
         store.delete()
     except OSError as error:
         raise SimError(f"The key couldn't be removed: {error}.")
-    entered, note = "", ""
+    entered, saved, note = "", "", ""
