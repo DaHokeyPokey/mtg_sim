@@ -88,7 +88,7 @@ Each release on GitHub has a Windows installer, `mtg-sim-X.Y.Z-setup.exe`, under
 
 The installer isn't signed, so the first time you run it, Windows SmartScreen may say "Windows protected your PC". Click **More info**, then **Run anyway**.
 
-- **Upgrade**: run a newer release's installer. It closes the app if it's open, replaces it where it is and keeps your settings and matchups. An older release's installer doesn't replace a newer version: it says so and stops. If Windows has the app registered but its version can't be read, every installer says so and stops: uninstall the app first, then install again.
+- **Upgrade**: run a newer release's installer, or have the app download it (see [Update the app](#update-the-app)). It closes the app if it's open, replaces it where it is and keeps your settings and matchups. An older release's installer doesn't replace a newer version: it says so and stops. If Windows has the app registered but its version can't be read, every installer says so and stops: uninstall the app first, then install again.
 - **Uninstall**: in **Settings > Apps > Installed apps**. It removes only what the installer put there: your settings, matchup folders, `run/` folders and Forge stay.
 
 ### Install on Ubuntu
@@ -101,8 +101,19 @@ sudo apt install ./mtg-sim_X.Y.Z_amd64.deb
 
 apt also installs the system libraries the app needs. The app goes in `/opt/mtg-sim`: start it from the app menu (**Sealed deck sim**) or with `mtg-sim`. It needs no Python or uv, but Forge and **Java 17 or newer** are still needed: set them up as in [One-time setup](#one-time-setup). The app reads the API key from `ANTHROPIC_API_KEY` as above. Started from the app menu, it sees only your desktop session's environment, not a variable set in a terminal. To give it the key, start it from a terminal where `ANTHROPIC_API_KEY` is set, as in [Run it](#run-it): `mtg-sim`. The variable stays available to later commands in that terminal until you clear it or close the terminal. A secret manager can supply the key to the app alone instead.
 
-- **Upgrade**: install a newer release's `.deb` the same way. It replaces the app where it is and keeps your settings and matchups.
+- **Upgrade**: install a newer release's `.deb` the same way, or have the app download it (see [Update the app](#update-the-app)). It replaces the app where it is and keeps your settings and matchups.
 - **Uninstall**: `sudo apt remove mtg-sim`. It removes only what the package put there: your settings, matchup folders, `run/` folders and Forge stay.
+
+### Update the app
+
+**Help > Check for updates** asks GitHub for the latest release, only when you click it: the app never checks by itself. The request has no token and nothing about you, and never the API key. The app then says that it's up to date, or names the newer version with a link to its release notes, or says why the check failed: no network, an error from GitHub (404 when the repository is private or gone), or an answer it doesn't expect, such as a latest release not named `vX.Y.Z`.
+
+For a newer version, **Download** gets its file for your system into a new temporary folder: `mtg-sim-X.Y.Z-setup.exe` on Windows, `mtg-sim_X.Y.Z_amd64.deb` on Ubuntu. The app checks the file against the release's `SHA256SUMS`. If that file is missing or malformed, has no line for the download, or the download doesn't match, the download is deleted and nothing runs. This catches a broken download, not a release that was changed on GitHub: it's the same trust as downloading the file yourself.
+
+- **Windows**: the app asks, then starts the installer and closes. The installer upgrades it as in [Install on Windows](#install-on-windows).
+- **Ubuntu**: the app shows the `sudo apt install` command for the downloaded file, with a button that copies it. Run it in a terminal, then start the app again. The app never asks for admin rights and starts nothing itself.
+
+By hand: download the newer release's installer or `.deb` from GitHub, under **Assets**, and run it as in [Install on Windows](#install-on-windows) or [Install on Ubuntu](#install-on-ubuntu). Either way your settings, matchups and `run/` folders stay.
 
 ### Build the app folder
 
@@ -112,7 +123,7 @@ PyInstaller makes a folder that runs the desktop app without Python, for the sys
 uv run --group build pyinstaller --noconfirm packaging/mtg_sim.spec
 ```
 
-PyInstaller is only for building: it's in the `build` group of `uv.lock`, so plain `uv sync` leaves it out. The app is then in `dist/mtg_sim`: start `dist/mtg_sim/mtg_sim` (`mtg_sim.exe` on Windows). The folder holds the app, PySide6, and the fonts with their licenses. It has no API key, settings, pools or results, and no Java or Forge: set those up as above. Its version is the one in `pyproject.toml`; on Windows it's in the `.exe`'s properties. `build/` holds PyInstaller's work files. Git ignores both folders.
+PyInstaller is only for building: it's in the `build` group of `uv.lock`, so plain `uv sync` leaves it out. The app is then in `dist/mtg_sim`: start `dist/mtg_sim/mtg_sim` (`mtg_sim.exe` on Windows). The folder holds the app, PySide6, the fonts with their licenses, and `pyproject.toml` for the app's version. It has no API key, settings, pools or results, and no Java or Forge: set those up as above. Its version is the one in `pyproject.toml`; on Windows it's in the `.exe`'s properties. `build/` holds PyInstaller's work files. Git ignores both folders.
 
 To check that the built app starts and ends, without a window, run `QT_QPA_PLATFORM=offscreen dist/mtg_sim/mtg_sim --self-test` (in PowerShell, set `$env:QT_QPA_PLATFORM = "offscreen"` first). It opens the main window on throwaway settings, closes it after a second and ends with code 0, or with 1 if the fonts didn't load.
 
@@ -197,5 +208,5 @@ Versions follow semver, still at 0.x, and live in `pyproject.toml` (`[project].v
 1. On a branch made from `nightly`, bump the version in `pyproject.toml`, then run `uv lock` so `uv.lock` follows it. Merge it into `nightly` as usual.
 2. Open the release pull request, `nightly` into `main`, and merge it only with the owner's OK.
 3. Tag `main`'s merge commit with the new version and push the tag: `git tag vX.Y.Z <merge commit>`, then `git push origin vX.Y.Z`.
-4. Check the release on GitHub. The tag's workflow fails without one if the tag doesn't match the version in `pyproject.toml`. Otherwise it builds and checks the installer and the .deb from the tagged commit with `build.yml`, then makes the release with generated notes, the installer and the .deb. Check that `mtg-sim-X.Y.Z-setup.exe` is attached: download it, install it over the previous version and start the app. Do the same on Ubuntu with `mtg-sim_X.Y.Z_amd64.deb`: `sudo apt install ./mtg-sim_X.Y.Z_amd64.deb` over the previous version, then start the app from the app menu.
+4. Check the release on GitHub. The tag's workflow fails without one if the tag doesn't match the version in `pyproject.toml`. Otherwise it builds and checks the installer and the .deb from the tagged commit with `build.yml`, then makes the release with generated notes, the installer, the .deb and `SHA256SUMS`. Check that `mtg-sim-X.Y.Z-setup.exe` is attached: download it, install it over the previous version and start the app. Do the same on Ubuntu with `mtg-sim_X.Y.Z_amd64.deb`: `sudo apt install ./mtg-sim_X.Y.Z_amd64.deb` over the previous version, then start the app from the app menu. Check that `SHA256SUMS` is attached with a line for each of the two files, and that **Help > Check for updates** in the installed app says it's up to date.
 5. Bring `nightly` up to date with `main`: merge `main` into `nightly`.

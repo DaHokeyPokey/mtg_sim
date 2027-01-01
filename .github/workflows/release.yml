@@ -54,8 +54,15 @@ jobs:
           name: deb
           path: deb
 
-      - name: Create the release, with the installer and the .deb
+      - name: Make SHA256SUMS of the installer and the .deb, for the app's Check for updates
+        env:
+          TAG: ${{ github.ref_name }}
+        run: | # in each file's folder, so each line names the file as it's attached
+          (cd installer && sha256sum "mtg-sim-${TAG#v}-setup.exe") > SHA256SUMS
+          (cd deb && sha256sum "mtg-sim_${TAG#v}_amd64.deb") >> SHA256SUMS
+
+      - name: Create the release, with the installer, the .deb and SHA256SUMS
         env:
           TAG: ${{ github.ref_name }}
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$TAG" "installer/mtg-sim-${TAG#v}-setup.exe" "deb/mtg-sim_${TAG#v}_amd64.deb"
+        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$TAG" "installer/mtg-sim-${TAG#v}-setup.exe" "deb/mtg-sim_${TAG#v}_amd64.deb" SHA256SUMS

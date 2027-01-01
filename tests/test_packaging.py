@@ -291,7 +291,16 @@ class ReleaseWorkflowTest(unittest.TestCase):
                                r"        with:\n          name: ([\w-]+)\n          path: ([\w-]+)\n", release)
         self.assertEqual(downloads, [("installer", "installer"), ("deb", "deb")])
         self.assertRegex(release, r'gh release create "\$TAG" .*"installer/mtg-sim-\$\{TAG#v\}-setup\.exe" '
-                                  r'"deb/mtg-sim_\$\{TAG#v\}_amd64\.deb"\n')
+                                  r'"deb/mtg-sim_\$\{TAG#v\}_amd64\.deb" SHA256SUMS\n')
+
+    def test_the_release_attaches_sha256sums_of_the_installer_and_the_deb_it_attaches(self):
+        # sha256sum run in each file's folder, so each line has the bare name of the file as attached
+        release = self.jobs["release"]
+        made = release.index('(cd installer && sha256sum "mtg-sim-${TAG#v}-setup.exe") > SHA256SUMS\n')
+        added = release.index('(cd deb && sha256sum "mtg-sim_${TAG#v}_amd64.deb") >> SHA256SUMS\n')
+        self.assertLess(made, added)
+        self.assertLess(added, release.index("gh release create"))
+        self.assertEqual(re.findall(r">+ *SHA256SUMS", release), ["> SHA256SUMS", ">> SHA256SUMS"])  # nothing else writes it
 
     def test_only_the_job_that_uploads_can_write(self):
         self.assertIn("\npermissions: {}\n", self.workflow)
@@ -360,7 +369,24 @@ class ReadmeTest(unittest.TestCase):
 
     def test_the_release_checklist_says_to_check_the_installer_and_the_deb(self):
         checks = heading(self.readme, "Releases")
-        self.assertRegex(checks, r"\n\d\. Check the release on GitHub\..*`mtg-sim-X\.Y\.Z-setup\.exe`.*`mtg-sim_X\.Y\.Z_amd64\.deb`")
+        self.assertRegex(checks, r"\n\d\. Check the release on GitHub\..*`mtg-sim-X\.Y\.Z-setup\.exe`.*`mtg-sim_X\.Y\.Z_amd64\.deb`"
+                                 r".*`SHA256SUMS`.*\*\*Help > Check for updates\*\*")
+
+    def test_the_update_section_covers_the_app_and_updating_by_hand(self):
+        self.assertIn('CHECK_FOR_UPDATES = "Check for &updates..."', read("desktop/window.py"))  # in the Help menu
+        update = heading(self.readme, "Update the app")
+        for words in ("**Help > Check for updates**", "only when you click it", "never the API key", "`SHA256SUMS`",
+                      "deleted and nothing runs", "a broken download", "asks, then starts the installer and closes",
+                      "`sudo apt install`", "never asks for admin rights", "By hand",
+                      "[Install on Windows](#install-on-windows)", "[Install on Ubuntu](#install-on-ubuntu)",
+                      "settings, matchups and `run/` folders stay"):
+            self.assertIn(words, update)
+        for title in "Install on Windows", "Install on Ubuntu":
+            self.assertIn("[Update the app](#update-the-app)", heading(self.readme, title), title)
+
+    def test_the_app_folder_holds_pyproject_toml_for_the_version(self):
+        self.assertIn("the fonts with their licenses, and `pyproject.toml` for the app's version",
+                      heading(self.readme, "Build the app folder"))
 
 
 if __name__ == "__main__":
