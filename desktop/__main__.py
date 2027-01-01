@@ -1,8 +1,8 @@
 """Start the desktop app: uv run python -m desktop
 
 With --self-test, the check of the built app, it opens the main window on throwaway settings, closes it after a second
-and ends with code 0, or with 1 if the fonts don't load or the app's version can't be read or isn't X.Y.Z. It needs no
-API key, Forge or network. Run it with QT_QPA_PLATFORM=offscreen so no window shows."""
+and ends with code 0, or with 1 if the fonts don't load, the icon can't be drawn, or the app's version can't be read or
+isn't X.Y.Z. It needs no API key, Forge or network. Run it with QT_QPA_PLATFORM=offscreen so no window shows."""
 import sys
 import tempfile
 from pathlib import Path
@@ -22,6 +22,8 @@ if __name__ == "__main__":
         loaded = {family for font_id in font_ids for family in QFontDatabase.applicationFontFamilies(font_id)}
         if not loaded.issuperset(look.FAMILIES):
             sys.exit(f"The app's fonts didn't load from {look.FONTS}.")
+        if app.windowIcon().pixmap(32).isNull():  # also when the built app lacks Qt's SVG plugins
+            sys.exit(f"The app's icon couldn't be drawn from {look.ICON}.")
         try:  # offline: only the file that Check for updates reads, which the built app must have
             updates.app_version()
         except (OSError, LookupError, TypeError, ValueError):  # missing, no [project].version, or not TOML

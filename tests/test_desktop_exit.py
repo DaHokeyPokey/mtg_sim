@@ -72,6 +72,16 @@ runpy.run_module("desktop", run_name="__main__")
 """
 
 
+# Runs python -m desktop --self-test with the icon in argv[1].
+ICON_FROM = """
+import runpy, sys
+from pathlib import Path
+from desktop import look
+look.ICON = Path(sys.argv.pop(1))
+runpy.run_module("desktop", run_name="__main__")
+"""
+
+
 # Runs python -m desktop --self-test with the pyproject.toml in argv[1], offline: a check or a download would fail.
 VERSION_FROM = """
 import runpy, sys
@@ -85,8 +95,8 @@ runpy.run_module("desktop", run_name="__main__")
 
 @unittest.skipUnless(importlib.util.find_spec("PySide6"), "PySide6 isn't installed")
 class SelfTestTest(unittest.TestCase):
-    """The check of the built app runs its self-test, so it must end by itself, and fail if the fonts don't load or
-    the app's version can't be read."""
+    """The check of the built app runs its self-test, so it must end by itself, and fail if the fonts don't load, the
+    icon can't be drawn or the app's version can't be read."""
 
     def self_test(self, *command):
         return subprocess.run([sys.executable, *command, "--self-test"], cwd=ROOT, capture_output=True, text=True,
@@ -108,6 +118,16 @@ class SelfTestTest(unittest.TestCase):
                     done = self.self_test("-c", FONTS_FROM, str(fonts))
                     self.assertEqual(done.returncode, 1)
                     self.assertIn(f"The app's fonts didn't load from {fonts}.", done.stderr)
+
+    def test_the_self_test_fails_if_the_icon_cannot_be_drawn(self):
+        with tempfile.TemporaryDirectory() as folder:
+            broken = Path(folder) / "broken.svg"
+            broken.write_text("not an SVG", encoding="utf-8")
+            for icon in Path(folder) / "missing.svg", broken:  # a built app without Qt's SVG plugins fails the same way
+                with self.subTest(icon.name):
+                    done = self.self_test("-c", ICON_FROM, str(icon))
+                    self.assertEqual(done.returncode, 1)
+                    self.assertIn(f"The app's icon couldn't be drawn from {icon}.", done.stderr)
 
     def test_the_self_test_reads_the_apps_version_from_where_check_for_updates_reads_it(self):
         with tempfile.TemporaryDirectory() as folder:

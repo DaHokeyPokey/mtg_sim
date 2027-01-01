@@ -5,12 +5,13 @@ from pathlib import Path
 from string import Template
 
 from PySide6.QtCore import QPointF, Qt
-from PySide6.QtGui import (QAccessible, QAccessibleAnnouncementEvent, QColor, QFont, QFontDatabase, QPainter, QPalette,
-                           QPen)
+from PySide6.QtGui import (QAccessible, QAccessibleAnnouncementEvent, QColor, QFont, QFontDatabase, QIcon, QPainter,
+                           QPalette, QPen)
 from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QLabel, QStyle, QStyleOptionButton, QWidget
 
 FONTS = Path(__file__).parent / "fonts"
 FAMILIES = ("Cinzel", "Cormorant Garamond")  # the fonts in FONTS, by the names the stylesheet and Heading use
+ICON = Path(__file__).parent / "mtg-sim.svg"  # the app's own icon, original artwork
 
 # Every color in the app is in these two tables.
 COLORS = {
@@ -164,9 +165,11 @@ QLabel[look="mana"] {
 
 
 def apply(app):
-    """Give the app its look, and return the ids of the fonts from FONTS, -1 for one that didn't load. A font that
-    can't load isn't an error: Qt then uses a system font."""
+    """Give the app its look and its icon, and return the ids of the fonts from FONTS, -1 for one that didn't load. A
+    font that can't load isn't an error: Qt then uses a system font. Nor is an icon that can't be drawn."""
     font_ids = [QFontDatabase.addApplicationFont(str(file)) for file in FONTS.glob("*.ttf")]
+    app.setWindowIcon(QIcon(str(ICON)))
+    app.setDesktopFileName("mtg-sim")  # Ubuntu's dock matches the windows to packaging/deb/mtg-sim.desktop by it
     app.setStyle("Fusion")  # the same on every platform, where the native one would draw its own focus marks
     app.styleHints().setColorScheme(Qt.ColorScheme.Dark)  # also gives the windows a dark title bar
     palette, role = QPalette(), QPalette.ColorRole

@@ -1,7 +1,8 @@
 ; Inno Setup script for the Windows installer. After the PyInstaller build (mtg_sim.spec), run it from the repo root
 ; with the version from pyproject.toml:
 ;   iscc /DAppVersion=X.Y.Z packaging\mtg_sim.iss
-; It makes dist\mtg-sim-X.Y.Z-setup.exe from dist\mtg_sim. Setup installs the app for the current user only, with no
+; It makes dist\mtg-sim-X.Y.Z-setup.exe from dist\mtg_sim, with the icon that the PyInstaller build draws in
+; dist\mtg_sim.ico from desktop\mtg-sim.svg. Setup installs the app for the current user only, with no
 ; admin prompt, and adds a Start menu entry. Setup and its uninstaller never touch the user's settings (in the registry
 ; under HKCU\Software\mtg_sim), matchup folders, run/ folders or Forge: the uninstaller removes only what setup installed.
 #ifndef AppVersion
@@ -23,6 +24,9 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\dist
 OutputBaseFilename=mtg-sim-{#AppVersion}-setup
+SetupIconFile=..\dist\mtg_sim.ico
+; The app's icon in Settings > Apps.
+UninstallDisplayIcon={app}\mtg_sim.exe
 
 [Files]
 Source: "..\dist\mtg_sim\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

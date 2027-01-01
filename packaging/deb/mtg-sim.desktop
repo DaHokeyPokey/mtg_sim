@@ -2,6 +2,7 @@
 Type=Application
 Name=Sealed deck sim
 Exec=mtg-sim
-Icon=applications-games
+Icon=mtg-sim
+StartupWMClass=mtg_sim
 Terminal=false
 Categories=Game;CardGame;

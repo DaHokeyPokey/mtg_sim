@@ -194,6 +194,15 @@ class LookTest(unittest.TestCase):
                 for text in (dialog.findChild(look.Heading), self.button(dialog, CANCEL), digits):
                     self.assertGreaterEqual(contrast(max(self.colors_in(text)), rgb(BACKGROUND)), 4.5)
 
+    def test_the_app_has_its_own_icon_in_the_designs_colors(self):
+        self.assertEqual(app.desktopFileName(), "mtg-sim")  # Ubuntu's dock finds packaging/deb/mtg-sim.desktop by it
+        image = app.windowIcon().pixmap(32).toImage()  # null, with no colors, if the icon can't be drawn
+        colors = {image.pixelColor(x, y).getRgb()[:3] for x in range(image.width()) for y in range(image.height())}
+        self.assertLessEqual({rgb(GOLD), rgb(BRIGHT_GOLD)}, colors)
+        # every color in the app is in look.COLORS, the icon's too
+        self.assertLessEqual(set(re.findall(r"#[0-9a-f]{6}", look.ICON.read_text(encoding="utf-8"))),
+                             set(look.COLORS.values()))
+
     def test_heading_digits_are_full_height_cormorant(self):
         heading = look.Heading("Week 16: 4 decks")
         document = QTextDocument()

@@ -1,8 +1,10 @@
 # PyInstaller spec for the desktop app. Run it from the repo root:
 #   uv run --group build pyinstaller --noconfirm packaging/mtg_sim.spec
 # It makes dist/mtg_sim/, a folder that runs without Python: the app, the engine it imports, PySide6, the fonts with
-# their licenses, and pyproject.toml for the app's version. Nothing else goes in: no API key, settings, run/ output,
-# pool files or Forge logs.
+# their licenses, the app's icon, and pyproject.toml for the app's version. Nothing else goes in: no API key, settings,
+# run/ output, pool files or Forge logs. On Windows it also draws dist/mtg_sim.ico from the icon, for the .exe and for
+# setup (mtg_sim.iss).
+import runpy
 import sys
 import tomllib
 from pathlib import Path
@@ -13,13 +15,36 @@ with open(ROOT / "pyproject.toml", "rb") as file:
 
 # By name, so nothing else that lands in desktop/fonts goes in. look.FONTS finds them next to look.py.
 FONTS = ["Cinzel.ttf", "Cinzel-OFL.txt", "CormorantGaramond.ttf", "CormorantGaramond-OFL.txt"]
+ICON = ROOT / "desktop" / "mtg-sim.svg"  # look.ICON finds it next to look.py
 
 a = Analysis([str(ROOT / "desktop" / "__main__.py")], pathex=[str(ROOT)],
              datas=[*((str(ROOT / "desktop" / "fonts" / name), "desktop/fonts") for name in FONTS),
+                    (str(ICON), "desktop"),
                     (str(ROOT / "pyproject.toml"), ".")])  # at the top, next to desktop/: updates.PYPROJECT
 
-version_info = None
-if sys.platform == "win32":  # the version in the .exe's properties
+icon = version_info = None
+if sys.platform == "win32":  # the icon of the .exe, its Start menu entry and its taskbar button, and its version
+    from PySide6.QtCore import QBuffer
+    from PySide6.QtGui import QImage, QPainter
+    from PySide6.QtSvg import QSvgRenderer
+
+    # by path, from any folder: "import packaging" would get the packaging library that PyInstaller uses
+    ico = runpy.run_path(str(Path(SPECPATH) / "ico.py"))["ico"]
+    renderer, pngs = QSvgRenderer(str(ICON)), {}
+    for size in (16, 24, 32, 48, 256):  # the sizes Windows shows
+        image = QImage(size, size, QImage.Format.Format_ARGB32)
+        image.fill(0)  # transparent around the rounded corners
+        painter = QPainter(image)
+        renderer.render(painter)
+        painter.end()
+        buffer = QBuffer()
+        buffer.open(QBuffer.OpenModeFlag.WriteOnly)
+        image.save(buffer, "PNG")
+        pngs[size] = bytes(buffer.data())
+    icon = str(Path(DISTPATH) / "mtg_sim.ico")  # next to the app folder, not in it: the .exe holds it
+    Path(icon).write_bytes(ico(pngs))
+
+    # the version in the .exe's properties
     from PyInstaller.utils.win32.versioninfo import (FixedFileInfo, StringFileInfo, StringStruct, StringTable,
                                                       VarFileInfo, VarStruct, VSVersionInfo)
     numbers = (*map(int, VERSION.split(".")), 0)  # semver, so 0.1.0 is 0.1.0.0
@@ -33,5 +58,5 @@ if sys.platform == "win32":  # the version in the .exe's properties
               VarFileInfo([VarStruct("Translation", [0x0409, 0x04B0])])])
 
 pyz = PYZ(a.pure)
-exe = EXE(pyz, a.scripts, exclude_binaries=True, name="mtg_sim", console=False, version=version_info)
+exe = EXE(pyz, a.scripts, exclude_binaries=True, name="mtg_sim", console=False, version=version_info, icon=icon)
 coll = COLLECT(exe, a.binaries, a.datas, name="mtg_sim")

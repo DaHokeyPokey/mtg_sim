@@ -154,11 +154,12 @@ jobs:
         run: |
           for version in "$VERSION" 0.0.0; do # and an older one, to upgrade from
             root="build/deb/$version"
-            mkdir -p "$root/DEBIAN" "$root/opt" "$root/usr/bin" "$root/usr/share/applications"
+            mkdir -p "$root/DEBIAN" "$root/opt" "$root/usr/bin" "$root/usr/share/applications" "$root/usr/share/icons/hicolor/scalable/apps"
             sed "s/@VERSION@/$version/" packaging/deb/control > "$root/DEBIAN/control"
             cp -a dist/mtg_sim "$root/opt/mtg-sim"
             ln -s /opt/mtg-sim/mtg_sim "$root/usr/bin/mtg-sim"
             cp packaging/deb/mtg-sim.desktop "$root/usr/share/applications/"
+            cp desktop/mtg-sim.svg "$root/usr/share/icons/hicolor/scalable/apps/" # the menu entry's Icon=mtg-sim
             dpkg-deb --root-owner-group --build "$root" "dist/mtg-sim_${version}_amd64.deb"
           done
       - name: Install the older .deb first
@@ -175,6 +176,7 @@ jobs:
           test "$(dpkg-query -W -f='${Version}' mtg-sim)" = "$VERSION"
           test "$(command -v mtg-sim)" = /usr/bin/mtg-sim
           test -f /usr/share/applications/mtg-sim.desktop
+          test -f /usr/share/icons/hicolor/scalable/apps/mtg-sim.svg
           timeout 120 mtg-sim --self-test
       - name: Removing the .deb removes the app and leaves the user's settings
         if: runner.os == 'Linux'
@@ -183,6 +185,7 @@ jobs:
           test ! -e /opt/mtg-sim
           test ! -L /usr/bin/mtg-sim
           test ! -e /usr/share/applications/mtg-sim.desktop
+          test ! -e /usr/share/icons/hicolor/scalable/apps/mtg-sim.svg
           grep -Fx ci-planted=kept ~/.config/mtg_sim/mtg_sim.conf
       - name: Keep the .deb for release.yml
         if: runner.os == 'Linux'
