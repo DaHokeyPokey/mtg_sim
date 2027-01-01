@@ -10,7 +10,6 @@ import struct
 import textwrap
 import tomllib
 import unittest
-import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -68,12 +67,15 @@ class InstallerScriptTest(unittest.TestCase):
         self.assertEqual(section(self.script, "Files"),
                          [r'Source: "..\dist\mtg_sim\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs'])
 
-    def test_a_start_menu_entry_named_like_the_window_and_no_desktop_icon(self):
+    def test_a_start_menu_entry_named_like_the_window_and_a_desktop_shortcut_ticked_by_default(self):
         self.assertIn('self.setWindowTitle("Sealed deck sim")', read("desktop/window.py"))
         self.assertIn("AppName=Sealed deck sim", self.setup)
-        self.assertEqual(section(self.script, "Icons"), [r'Name: "{autoprograms}\Sealed deck sim"; Filename: "{app}\mtg_sim.exe"'])
-        self.assertIsNone(section(self.script, "Tasks"))
-        self.assertNotRegex(self.script, r"(?i)desktop\}")
+        self.assertEqual(section(self.script, "Icons"),
+                         [r'Name: "{autoprograms}\Sealed deck sim"; Filename: "{app}\mtg_sim.exe"',
+                          r'Name: "{autodesktop}\Sealed deck sim"; Filename: "{app}\mtg_sim.exe"; Tasks: desktopicon'])
+        # no unchecked or checkedonce flag, so it's ticked; the uninstaller removes the shortcut with the app
+        self.assertEqual(section(self.script, "Tasks"), ['Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; '
+                                                         'GroupDescription: "{cm:AdditionalIcons}"'])
 
     def test_it_closes_the_running_app_before_replacing_its_files(self):
         self.assertIn("CloseApplications=yes", self.setup)
@@ -146,23 +148,17 @@ class DebPackageTest(unittest.TestCase):
         self.assertEqual(group, "[Desktop Entry]")
         self.assertEqual(dict(line.split("=", 1) for line in lines),
                          {"Type": "Application", "Name": "Sealed deck sim", "Exec": "mtg-sim",
-                          "Icon": "mtg-sim",  # build.yml installs desktop/mtg-sim.svg under that name
+                          "Icon": "mtg-sim",  # build.yml installs desktop/mtg-sim.png under that name
                           "StartupWMClass": "mtg_sim", "Terminal": "false", "Categories": "Game;CardGame;"})
 
 
 class AppIconTest(unittest.TestCase):
-    """The app's own icon: the SVG the app and the .deb use, and the .ico the Windows build draws from it."""
-
-    def test_the_svg_is_original_artwork_in_plain_shapes_with_no_image_or_text(self):
-        svg = read("desktop/mtg-sim.svg")
-        self.assertIn("original artwork made for this project", svg)
-        tags = {element.tag.split("}")[1] for element in ET.fromstring(svg).iter()}
-        # shapes that Qt's SVG renderer draws, and no raster image, text, filter, mask or style sheet
-        self.assertLessEqual(tags, {"svg", "defs", "linearGradient", "stop", "rect", "path", "circle"})
+    """The app's own icon, the PSL icon: the PNG the app and the .deb use, and the .ico the Windows build draws from it.
+    tests/test_desktop_look.py checks the PNG itself."""
 
     def test_the_icon_and_the_ico_drawn_from_it_are_all_rights_reserved_and_the_app_does_not_carry_the_notice(self):
         notice = read("desktop/mtg-sim-LICENSE.txt")  # named like the fonts' *-OFL.txt
-        for words in "desktop/mtg-sim.svg", "dist/mtg_sim.ico", "every image drawn from it", \
+        for words in "desktop/mtg-sim.png", "the PSL icon", "dist/mtg_sim.ico", "every image drawn from it", \
                 "Copyright 2027 DaHokeyPokey. All rights reserved. Distributed only with this app.":
             self.assertIn(words, notice)
         self.assertNotIn("mtg-sim-LICENSE", read("packaging/mtg_sim.spec"))  # the built app carries only what it uses
@@ -182,19 +178,24 @@ class AppIconTest(unittest.TestCase):
                 offset += len(png)
         self.assertEqual(len(data), offset)
 
-    def test_the_spec_bundles_the_svg_and_gives_the_exe_the_ico_it_draws_from_it(self):
-        self.assertIn('ICON = Path(__file__).parent / "mtg-sim.svg"', read("desktop/look.py"))  # where the app reads it
+    def test_the_spec_bundles_the_png_and_gives_the_exe_the_ico_it_draws_from_it(self):
+        self.assertIn('ICON = Path(__file__).parent / "mtg-sim.png"', read("desktop/look.py"))  # where the app reads it
         spec = read("packaging/mtg_sim.spec")
-        for words in ('ICON = ROOT / "desktop" / "mtg-sim.svg"', '(str(ICON), "desktop")',
+        for words in ('ICON = ROOT / "desktop" / "mtg-sim.png"', '(str(ICON), "desktop")',
                       'ico = runpy.run_path(str(Path(SPECPATH) / "ico.py"))["ico"]',
                       "for size in (16, 24, 32, 48, 256)", "icon=icon"):
             self.assertIn(words, spec)
+        self.assertNotIn("Svg", spec)
         # a build stops with a plain message, rather than give the .exe and setup a blank or broken icon
-        BuildWorkflowTest.assert_in_order(self, spec, "if not renderer.isValid():\n",
-                                          '''sys.exit(f"The app's icon couldn't be read from {ICON}.")''',
-                                          'if not image.save(buffer, "PNG"):\n',
-                                          '''sys.exit(f"The app's icon couldn't be written as a {size} px PNG.")''',
-                                          'Path(DISTPATH) / "mtg_sim.ico"')
+        BuildWorkflowTest.assert_in_order(
+            self, spec, "source, pngs = QImage(str(ICON)), {}\n",
+            "if source.isNull() or source.width() != source.height() or source.width() < 256:\n",
+            '''sys.exit(f"The app's icon, {ICON}, must be a square PNG of at least 256 x 256 pixels.")''',
+            "image = source.scaled(size, size, Qt.AspectRatioMode.IgnoreAspectRatio,\n",
+            "Qt.TransformationMode.SmoothTransformation).convertToFormat(QImage.Format.Format_ARGB32)\n",
+            'if not image.save(buffer, "PNG"):\n',
+            '''sys.exit(f"The app's icon couldn't be written as a {size} px PNG.")''',
+            'Path(DISTPATH) / "mtg_sim.ico"')
         self.assertLess(spec.index('if sys.platform == "win32"'), spec.index('Path(DISTPATH) / "mtg_sim.ico"'))  # Windows only
 
 
@@ -348,7 +349,7 @@ class BuildWorkflowTest(unittest.TestCase):
             self.assertIn("if: runner.os == 'Linux'\n", self.step(name), name)
 
         build = self.step(names[0])
-        icons = "/usr/share/icons/hicolor/scalable/apps"  # where the menu entry's Icon=mtg-sim is found
+        icons = "/usr/share/icons/hicolor/256x256/apps"  # where the menu entry's Icon=mtg-sim is found
         self.assert_in_order(build, 'for version in "$VERSION" 0.0.0; do',  # and an older one, to upgrade from
                              'root="build/deb/$version"',
                              'mkdir -p "$root/DEBIAN" "$root/opt" "$root/usr/bin" "$root/usr/share/applications" '
@@ -357,7 +358,7 @@ class BuildWorkflowTest(unittest.TestCase):
                              'cp -a dist/mtg_sim "$root/opt/mtg-sim"',
                              'ln -s /opt/mtg-sim/mtg_sim "$root/usr/bin/mtg-sim"',
                              'cp packaging/deb/mtg-sim.desktop "$root/usr/share/applications/"',
-                             f'cp desktop/mtg-sim.svg "$root{icons}/"',
+                             f'cp desktop/mtg-sim.png "$root{icons}/"',
                              'dpkg-deb --root-owner-group --build "$root" "dist/mtg-sim_${version}_amd64.deb"')
         self.assertEqual(build.count("$root/DEBIAN"), 2)  # it holds only the control file: no maintainer scripts
 
@@ -371,11 +372,11 @@ class BuildWorkflowTest(unittest.TestCase):
                              "sudo apt-get install -y ./dist/mtg-sim_0.0.0_amd64.deb\n", installed("0.0.0"))
         self.assert_in_order(self.step(names[2]), 'sudo apt-get install -y "./dist/mtg-sim_${VERSION}_amd64.deb"\n',
                              installed('"$VERSION"'), 'test "$(command -v mtg-sim)" = /usr/bin/mtg-sim\n',
-                             "test -f /usr/share/applications/mtg-sim.desktop\n", f"test -f {icons}/mtg-sim.svg\n",
+                             "test -f /usr/share/applications/mtg-sim.desktop\n", f"test -f {icons}/mtg-sim.png\n",
                              "timeout 120 mtg-sim --self-test")
         self.assert_in_order(self.step(names[3]), "sudo apt-get remove -y mtg-sim\n", "test ! -e /opt/mtg-sim\n",
                              "test ! -L /usr/bin/mtg-sim\n", "test ! -e /usr/share/applications/mtg-sim.desktop\n",
-                             f"test ! -e {icons}/mtg-sim.svg\n", f"grep -Fx ci-planted=kept {settings}")
+                             f"test ! -e {icons}/mtg-sim.png\n", f"grep -Fx ci-planted=kept {settings}")
 
         keep = self.step(names[4])
         self.assertRegex(keep, rf"uses: actions/upload-artifact{PIN}\n")
@@ -431,9 +432,13 @@ class ReadmeTest(unittest.TestCase):
     def setUpClass(cls):
         cls.readme = read("README.md")
 
-    def test_the_desktop_app_section_says_the_icon_is_original_and_all_rights_reserved(self):
-        self.assertIn("The app's icon (`desktop/mtg-sim.svg`) is original, all rights reserved, with its notice in "
+    def test_the_desktop_app_section_says_the_icon_is_the_psl_icon_and_all_rights_reserved(self):
+        self.assertIn("The app's icon (`desktop/mtg-sim.png`) is the PSL icon, all rights reserved, with its notice in "
                       "`desktop/mtg-sim-LICENSE.txt`.", heading(self.readme, "Desktop app"))
+
+    def test_the_windows_install_offers_a_desktop_shortcut_ticked_by_default(self):
+        self.assertIn("and adds **Sealed deck sim** to the Start menu. Setup also offers a desktop shortcut, ticked by "
+                      "default.", heading(self.readme, "Install on Windows"))
 
     def test_the_install_section_covers_smartscreen_java_and_forge(self):
         install = heading(self.readme, "Install on Windows")
@@ -524,7 +529,7 @@ class ReadmeTest(unittest.TestCase):
 
     def test_the_app_folder_holds_pyproject_toml_for_the_version_and_the_self_test_reads_it(self):
         folder = heading(self.readme, "Build the app folder")
-        self.assertIn("the fonts with their licenses, the app's icon (`desktop/mtg-sim.svg`) and `pyproject.toml` for "
+        self.assertIn("the fonts with their licenses, the app's icon (`desktop/mtg-sim.png`) and `pyproject.toml` for "
                       "the app's version", folder)
         self.assertIn("ends with code 0, or with 1 if the fonts didn't load, if the icon couldn't be drawn, or if the "
                       "app's version couldn't be read from that `pyproject.toml` or isn't three numbers, X.Y.Z.", folder)
@@ -533,7 +538,7 @@ class ReadmeTest(unittest.TestCase):
         folder = heading(self.readme, "Build the app folder")
         self.assertIn("On Windows the build also draws `dist/mtg_sim.ico` from the icon, for the `.exe` and the "
                       "installer.", folder)
-        self.assertIn("and the icon in `/usr/share/icons/hicolor/scalable/apps`", folder)
+        self.assertIn("and the icon in `/usr/share/icons/hicolor/256x256/apps`", folder)
 
     def test_the_ci_section_says_the_ubuntu_job_checks_the_icon_is_installed_and_removed(self):
         ci = heading(self.readme, "Continuous integration").split(". ")

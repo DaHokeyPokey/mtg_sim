@@ -15,7 +15,7 @@ with open(ROOT / "pyproject.toml", "rb") as file:
 
 # By name, so nothing else that lands in desktop/fonts goes in. look.FONTS finds them next to look.py.
 FONTS = ["Cinzel.ttf", "Cinzel-OFL.txt", "CormorantGaramond.ttf", "CormorantGaramond-OFL.txt"]
-ICON = ROOT / "desktop" / "mtg-sim.svg"  # look.ICON finds it next to look.py
+ICON = ROOT / "desktop" / "mtg-sim.png"  # look.ICON finds it next to look.py
 
 a = Analysis([str(ROOT / "desktop" / "__main__.py")], pathex=[str(ROOT)],
              datas=[*((str(ROOT / "desktop" / "fonts" / name), "desktop/fonts") for name in FONTS),
@@ -24,21 +24,17 @@ a = Analysis([str(ROOT / "desktop" / "__main__.py")], pathex=[str(ROOT)],
 
 icon = version_info = None
 if sys.platform == "win32":  # the icon of the .exe, its Start menu entry and its taskbar button, and its version
-    from PySide6.QtCore import QBuffer
-    from PySide6.QtGui import QImage, QPainter
-    from PySide6.QtSvg import QSvgRenderer
+    from PySide6.QtCore import QBuffer, Qt
+    from PySide6.QtGui import QImage
 
     # by path, from any folder: "import packaging" would get the packaging library that PyInstaller uses
     ico = runpy.run_path(str(Path(SPECPATH) / "ico.py"))["ico"]
-    renderer, pngs = QSvgRenderer(str(ICON)), {}
-    if not renderer.isValid():
-        sys.exit(f"The app's icon couldn't be read from {ICON}.")
+    source, pngs = QImage(str(ICON)), {}
+    if source.isNull() or source.width() != source.height() or source.width() < 256:
+        sys.exit(f"The app's icon, {ICON}, must be a square PNG of at least 256 x 256 pixels.")
     for size in (16, 24, 32, 48, 256):  # the sizes Windows shows
-        image = QImage(size, size, QImage.Format.Format_ARGB32)
-        image.fill(0)  # transparent around the rounded corners
-        painter = QPainter(image)
-        renderer.render(painter)
-        painter.end()
+        image = source.scaled(size, size, Qt.AspectRatioMode.IgnoreAspectRatio,
+                              Qt.TransformationMode.SmoothTransformation).convertToFormat(QImage.Format.Format_ARGB32)
         buffer = QBuffer()
         buffer.open(QBuffer.OpenModeFlag.WriteOnly)
         if not image.save(buffer, "PNG"):

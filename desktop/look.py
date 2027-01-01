@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QLabel, QStyle, QStyleOpti
 
 FONTS = Path(__file__).parent / "fonts"
 FAMILIES = ("Cinzel", "Cormorant Garamond")  # the fonts in FONTS, by the names the stylesheet and Heading use
-ICON = Path(__file__).parent / "mtg-sim.svg"  # the app's own icon, original artwork
+ICON = Path(__file__).parent / "mtg-sim.png"  # the app's icon, the PSL icon, 256 x 256
 
 # Every color in the app is in these two tables.
 COLORS = {

@@ -121,9 +121,9 @@ class SelfTestTest(unittest.TestCase):
 
     def test_the_self_test_fails_if_the_icon_cannot_be_drawn(self):
         with tempfile.TemporaryDirectory() as folder:
-            broken = Path(folder) / "broken.svg"
-            broken.write_text("not an SVG", encoding="utf-8")
-            for icon in Path(folder) / "missing.svg", broken:  # a built app without Qt's SVG plugins fails the same way
+            broken = Path(folder) / "broken.png"
+            broken.write_text("not a PNG", encoding="utf-8")
+            for icon in Path(folder) / "missing.png", broken:
                 with self.subTest(icon.name):
                     done = self.self_test("-c", ICON_FROM, str(icon))
                     self.assertEqual(done.returncode, 1)

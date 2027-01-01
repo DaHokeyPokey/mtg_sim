@@ -22,7 +22,7 @@ if __name__ == "__main__":
         loaded = {family for font_id in font_ids for family in QFontDatabase.applicationFontFamilies(font_id)}
         if not loaded.issuperset(look.FAMILIES):
             sys.exit(f"The app's fonts didn't load from {look.FONTS}.")
-        if app.windowIcon().pixmap(32).isNull():  # also when the built app lacks Qt's SVG plugins
+        if app.windowIcon().pixmap(32).isNull():  # also when the built app lacks the icon file
             sys.exit(f"The app's icon couldn't be drawn from {look.ICON}.")
         try:  # offline: only the file that Check for updates reads, which the built app must have
             updates.app_version()
