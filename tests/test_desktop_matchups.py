@@ -32,10 +32,11 @@ except ModuleNotFoundError as exc:
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import sealed_sim  # noqa: E402
-from desktop import look, matchups, window as desktop_window  # noqa: E402
+from desktop import keystore, look, matchups, window as desktop_window  # noqa: E402
 from sealed_sim import SimError  # noqa: E402
 
 FAKE_KEY = "sk-ant-fake-key-for-tests"
+SETTINGS_KEY = "sk-ant-fake-key-from-settings"
 MARKUP = "<b>W&U</b> &amp; <img src='x'>"
 STATES = ("Done", "In progress", "Not started")
 Key = Qt.Key
@@ -45,9 +46,11 @@ def setUpModule():
     global app  # Qt needs the one QApplication to stay alive
     app = QApplication.instance() or QApplication([])
     look.apply(app)
-    # No test may reach the network or launch Forge.
-    for owner, name in ((sealed_sim, "http_json"), (sealed_sim.subprocess, "run"), (sealed_sim.subprocess, "Popen")):
-        refuse = mock.patch.object(owner, name, side_effect=AssertionError("tests must stub network and Forge calls"))
+    # No test may reach the network, launch Forge or use the system's key store.
+    refused = AssertionError("tests must stub network, Forge and key store calls")
+    for owner, name in ((sealed_sim, "http_json"), (sealed_sim.subprocess, "run"), (sealed_sim.subprocess, "Popen"),
+                        *((keystore.store, call) for call in ("read", "write", "delete"))):
+        refuse = mock.patch.object(owner, name, side_effect=refused)
         refuse.start()
         unittest.addModuleCleanup(refuse.stop)
 
@@ -88,9 +91,10 @@ class FakeBuild:
     def __init__(self):
         self.calls, self.todo, self.thread = [], queue.Queue(), None
 
-    def __call__(self, mine, opp, out_dir, model, notes, progress, stop_on_unknown):
+    def __call__(self, mine, opp, out_dir, model, notes, progress, stop_on_unknown, api_key):
         assert stop_on_unknown  # the app never pays for decks built from cards without text
         self.calls.append((mine, opp, out_dir.parent, model, notes))  # it builds into a folder in the matchup
+        self.api_key = api_key
         self.thread = threading.current_thread()
         while True:
             step = self.todo.get(timeout=30)
@@ -126,9 +130,12 @@ class ScreensTest(unittest.TestCase):
         self.mine.write_text("Quantity,Name\n2,Serra Angel\n1,Pacifism\n", encoding="utf-8")
         self.opp.write_text("1 Shock\n", encoding="utf-8")
         self.build = FakeBuild()
-        key = mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": FAKE_KEY})
-        key.start()
-        self.addCleanup(key.stop)
+        for key in (mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": FAKE_KEY}),
+                    mock.patch.object(keystore, "entered", ""), mock.patch.object(keystore, "saved", ""),
+                    mock.patch.object(keystore, "note", ""),
+                    mock.patch.object(keystore, "store", mock.Mock())):  # never the real Credential Manager or keyring
+            key.start()
+            self.addCleanup(key.stop)
         announce = mock.patch.object(QAccessible, "updateAccessibility")
         self.announce = announce.start()
         self.addCleanup(announce.stop)
@@ -394,6 +401,7 @@ class MatchupDialogTest(ScreensTest):
                                                      "notes": MARKUP + "\nline 2"})
         self.assertEqual(self.build.calls,
                          [(str(self.mine), str(self.opp), path, "some-model", MARKUP + "\nline 2")])
+        self.assertEqual(self.build.api_key, FAKE_KEY)
         self.assertIsNot(self.build.thread, threading.main_thread())
         self.assertTrue(self.build.thread.daemon)  # so it can't keep the app from closing
         self.assertEqual(spoken(self.window.page.title), "Week 6")
@@ -401,8 +409,7 @@ class MatchupDialogTest(ScreensTest):
     def test_without_the_key_a_message_says_so_and_build_is_off(self):
         self.without_key()
         dialog = self.new_dialog()
-        self.assertIn("ANTHROPIC_API_KEY is not set\nBuilding decks needs it. Set it, then restart the app.",
-                      texts(dialog))
+        self.assertIn("No API key\nBuilding decks needs it. Enter it in File > Settings.", texts(dialog))
         self.fill(dialog)
         self.assertFalse(dialog.build_button.isEnabled())
         dialog.name.setFocus()
@@ -413,7 +420,18 @@ class MatchupDialogTest(ScreensTest):
     def test_with_the_key_there_is_no_message(self):
         dialog = self.new_dialog()
         self.assertTrue(dialog.build_button.isEnabled())
-        self.assertFalse(any("ANTHROPIC_API_KEY" in text for text in texts(dialog)))
+        self.assertFalse(any("No API key" in text for text in texts(dialog)))
+
+    def test_the_key_from_settings_builds_and_stays_out_of_the_environment(self):
+        self.without_key()
+        keystore.entered = SETTINGS_KEY
+        dialog = self.new_dialog()
+        self.assertFalse(any("No API key" in text for text in texts(dialog)))
+        self.fill(dialog)
+        self.press_build(dialog)
+        self.wait(lambda: self.build.thread)
+        self.assertEqual(self.build.api_key, SETTINGS_KEY)
+        self.assertNotIn(SETTINGS_KEY, os.environ.values())  # Forge and the update installer get the app's environment
 
     def test_a_pool_is_read_when_its_field_is_left_not_at_every_key(self):
         dialog = self.new_dialog()
@@ -1105,7 +1123,15 @@ class DecksTest(ScreensTest):
         self.open()
         page = self.open_row()
         self.assertFalse(page.build_button.isEnabled())
-        self.assertTrue(any("ANTHROPIC_API_KEY is not set" in text for text in texts(page.view)))
+        self.assertTrue(any("No API key" in text for text in texts(page.view)))
+        self.window.settings_action.trigger()  # a key saved there turns it on at once
+        settings = app.activeModalWidget()
+        settings.new_key.setText(SETTINGS_KEY)
+        settings.save_key.click()
+        settings.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Cancel).click()  # it stays saved
+        page = self.window.page
+        self.assertTrue(page.build_button.isEnabled())
+        self.assertFalse(any("No API key" in text for text in texts(page.view)))
 
     def test_names_for_screen_readers(self):
         page = self.open_decks()

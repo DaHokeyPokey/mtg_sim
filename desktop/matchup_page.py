@@ -1,5 +1,4 @@
 """The page of one matchup: its decks, the build that makes them, or why there are none yet."""
-import os
 import re
 import threading
 import traceback
@@ -10,7 +9,7 @@ from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEd
                                QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QTabWidget,
                                QVBoxLayout, QWidget)
 
-from desktop import look, matchups
+from desktop import keystore, look, matchups
 from sealed_sim import SimError
 
 STEPS = (  # what each build step is called before, during and after it
@@ -24,12 +23,12 @@ MARKS = (("○", "Not started", "secondary"), ("●", "In progress", "active"), 
 
 
 def has_key():
-    """Whether the API key is set. The app never shows or saves its value."""
-    return bool(os.environ.get("ANTHROPIC_API_KEY"))
+    """Whether the app has an API key, ANTHROPIC_API_KEY's or the one from Settings. The app never shows its value."""
+    return bool(keystore.key())
 
 
 def key_notice(use="Building decks"):
-    return look.NoticeLabel(f"ANTHROPIC_API_KEY is not set\n{use} needs it. Set it, then restart the app.")
+    return look.NoticeLabel(f"No API key\n{use} needs it. Enter it in File > Settings.")
 
 
 class Task(QObject):

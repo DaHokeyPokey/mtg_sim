@@ -23,7 +23,7 @@ except ModuleNotFoundError as exc:
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import sealed_sim  # noqa: E402
-from desktop import updates, window as desktop_window  # noqa: E402
+from desktop import keystore, updates, window as desktop_window  # noqa: E402
 from sealed_sim import SimError  # noqa: E402
 
 NOTES = "https://github.com/DaHokeyPokey/mtg_sim/releases/tag/v0.2.0"
@@ -37,10 +37,12 @@ Close = QMessageBox.StandardButton.Close
 def setUpModule():
     global app  # Qt needs the one QApplication to stay alive
     app = QApplication.instance() or QApplication([])
-    # No test may reach the network, launch Forge or start an installer.
+    # No test may reach the network, launch Forge, start an installer or use the system's key store.
+    refused = AssertionError("tests must stub network, process and key store calls")
     for owner, name in ((sealed_sim, "http_json"), (updates.urllib.request, "urlopen"), (updates.OPENER, "open"),
-                        (sealed_sim.subprocess, "run"), (sealed_sim.subprocess, "Popen")):
-        refuse = mock.patch.object(owner, name, side_effect=AssertionError("tests must stub network and process calls"))
+                        (sealed_sim.subprocess, "run"), (sealed_sim.subprocess, "Popen"),
+                        *((keystore.store, call) for call in ("read", "write", "delete"))):
+        refuse = mock.patch.object(owner, name, side_effect=refused)
         refuse.start()
         unittest.addModuleCleanup(refuse.stop)
 

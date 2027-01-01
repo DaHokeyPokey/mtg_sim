@@ -1089,6 +1089,12 @@ class BuildCommandTest(TempDirTest):
         self.assertEqual([name for name, *_ in steps], ["pools", "cards"] + ["building"] * 3)
         self.assertEqual(sealed_sim.SimError("Other").problems, [])
 
+    def test_the_desktop_apps_key_is_used_instead_of_the_environments(self):
+        self.replies = [self.result()]
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-ant-some-other-key"}):
+            sealed_sim.build_decks(self.mine, self.opp, self.run_dir, "some-model", "They like red.", api_key=self.KEY)
+        self.check_requests()
+
     def test_a_missing_key_stops_before_claude_is_asked_and_manual_needs_none(self):
         with mock.patch.dict(os.environ):
             del os.environ["ANTHROPIC_API_KEY"]

@@ -25,7 +25,7 @@ except ModuleNotFoundError as exc:
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from desktop import look, window as desktop_window  # noqa: E402
+from desktop import keystore, look, window as desktop_window  # noqa: E402
 
 # The design's colors, written out again so that a changed color fails here.
 BACKGROUND, PANEL, FIELD, BUTTON = "#0d0b0a", "#18120f", "#120e0b", "#211914"
@@ -77,6 +77,11 @@ def setUpModule():
     global app  # Qt needs the one QApplication to stay alive
     app = QApplication.instance() or QApplication([])
     look.apply(app)
+    # No test may use the system's key store: a test that needs one fakes it.
+    for call in "read", "write", "delete":
+        refuse = mock.patch.object(keystore.store, call, side_effect=AssertionError("tests must fake the key store"))
+        refuse.start()
+        unittest.addModuleCleanup(refuse.stop)
 
 
 class LookTest(unittest.TestCase):
@@ -150,7 +155,8 @@ class LookTest(unittest.TestCase):
         settings = QSettings(str(self.dir / "settings.ini"), QSettings.Format.IniFormat)
         fake_app = mock.Mock(**{"exec.side_effect": lambda: app.closeAllWindows() or 0})
         with mock.patch("PySide6.QtWidgets.QApplication", return_value=fake_app), \
-                mock.patch("PySide6.QtCore.QSettings", return_value=settings), self.assertRaises(SystemExit):
+                mock.patch("PySide6.QtCore.QSettings", return_value=settings), \
+                mock.patch.object(keystore, "load"), self.assertRaises(SystemExit):  # never the user's saved key
             runpy.run_module("desktop", run_name="__main__")
         fake_app.setStyleSheet.assert_called_once_with(app.styleSheet())
 
@@ -415,8 +421,9 @@ class LookTest(unittest.TestCase):
     def test_fields_and_buttons_are_36_pixels_tall(self):
         self.open_window()
         dialog = self.open_dialog()
-        controls = [dialog.forge_jar, dialog.matchup_folder, dialog.model, *dialog.findChildren(QPushButton)]
-        self.assertEqual([control.height() for control in controls], [36] * 7)
+        controls = [dialog.forge_jar, dialog.matchup_folder, dialog.model, dialog.new_key,
+                    *dialog.findChildren(QPushButton)]
+        self.assertEqual([control.height() for control in controls], [36] * 10)
 
     def test_keyboard_focus_is_visible_on_every_control(self):
         combo, main, tabs, back = QComboBox(), QPushButton("OK"), QTabWidget(), QPushButton("‹")
@@ -467,7 +474,8 @@ class LookTest(unittest.TestCase):
     def test_tab_moves_through_the_dialog_in_reading_order(self):
         dialog = self.open_dialog()
         expected = [dialog.forge_jar, dialog.forge_jar_browse, dialog.matchup_folder, dialog.matchup_folder_browse,
-                    dialog.model, *dialog.findChild(QDialogButtonBox).buttons()]
+                    dialog.model, dialog.new_key, dialog.save_key, dialog.remove_key,
+                    *dialog.findChild(QDialogButtonBox).buttons()]
         dialog.forge_jar.setFocus()
         visited = []
         for _ in expected:
