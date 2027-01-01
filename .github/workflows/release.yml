@@ -1,49 +1,79 @@
 name: Release
 
+# Each push to nightly publishes a nightly pre-release, vX.Y.Z.N: the version in pyproject.toml and this workflow's run
+# number. Each push to main publishes the release vX.Y.Z from pyproject.toml. See Releases in the README.
 on:
   push:
-    tags: ["v*.*.*"]
+    branches: [main, nightly]
 
 permissions: {}
 
+# No limit on runs at once: a run waiting for another could be dropped, with its merge's release. Versions don't clash:
+# a nightly's has its run number, and a version already released fails the tag check.
 jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Check the tag matches the version in pyproject.toml
+      - name: The version to release
+        id: version
         env:
-          TAG: ${{ github.ref_name }}
+          BRANCH: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
           python3 - <<'EOF'
-          import os, sys, tomllib
+          import os, re, sys, tomllib
           with open("pyproject.toml", "rb") as f:
               version = tomllib.load(f)["project"]["version"]
-          tag = os.environ["TAG"]
-          if tag != f"v{version}":
-              print(f"::error::The tag {tag} doesn't match the version in pyproject.toml (v{version}).")
+          if not (isinstance(version, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)):
+              print(f"::error::The version in pyproject.toml, {version!r}, isn't three numbers (X.Y.Z).")
               sys.exit(1)
-          print(f"The tag {tag} matches the version in pyproject.toml.")
+          if os.environ["BRANCH"] == "nightly":
+              version += "." + os.environ["RUN_NUMBER"]  # after X.Y.Z, and before the next release
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"version={version}", file=output)
           EOF
 
-  build: # the Windows installer and the Ubuntu .deb from the tagged commit, installed and started before they're kept
+      - name: Fail if this version is already released
+        env:
+          TAG: v${{ steps.version.outputs.version }}
+        run: | # a release's tag is made with it; git ls-remote ends with 2 when the tag isn't there
+          code=0
+          git ls-remote --exit-code --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/$TAG" || code=$?
+          if [ "$code" = 0 ]; then
+            echo "::error::$TAG is already released; bump the version in pyproject.toml"
+            exit 1
+          fi
+          if [ "$code" != 2 ]; then
+            echo "::error::Couldn't ask GitHub whether $TAG is already released (git ls-remote ended with code $code)."
+            exit 1
+          fi
+
+  build: # the Windows installer and the Ubuntu .deb of this version, installed and started before they're kept
     needs: check
     uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ needs.check.outputs.version }}
     permissions:
       contents: read
 
-  release: # the only job that can write
-    needs: build
+  release: # with clean-up, the only jobs that can write
+    needs: [check, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
+    env:
+      TAG: v${{ needs.check.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -55,14 +85,69 @@ jobs:
           path: deb
 
       - name: Make SHA256SUMS of the installer and the .deb, for the app's Check for updates
-        env:
-          TAG: ${{ github.ref_name }}
         run: | # in each file's folder, so each line names the file as it's attached
           (cd installer && sha256sum "mtg-sim-${TAG#v}-setup.exe") > SHA256SUMS
           (cd deb && sha256sum "mtg-sim_${TAG#v}_amd64.deb") >> SHA256SUMS
 
-      - name: Create the release, with the installer, the .deb and SHA256SUMS
-        env:
-          TAG: ${{ github.ref_name }}
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$TAG" "installer/mtg-sim-${TAG#v}-setup.exe" "deb/mtg-sim_${TAG#v}_amd64.deb" SHA256SUMS
+      - name: Fail if this version is already released
+        run: | # again, just before the release makes its tag: one pushed by hand since the check mustn't get this release
+          code=0
+          git ls-remote --exit-code --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/$TAG" || code=$?
+          if [ "$code" = 0 ]; then
+            echo "::error::$TAG is already released; bump the version in pyproject.toml"
+            exit 1
+          fi
+          if [ "$code" != 2 ]; then
+            echo "::error::Couldn't ask GitHub whether $TAG is already released (git ls-remote ended with code $code)."
+            exit 1
+          fi
+
+      - name: Create the release and its tag, with the installer, the .deb and SHA256SUMS
+        run: | # the tag at the pushed commit; a tag made with the run's token starts no workflow
+          nightly=()
+          if [ "$GITHUB_REF_NAME" = nightly ]; then
+            nightly=(--prerelease --latest=false) # never the latest release, all that Check for updates reads by default
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" "${nightly[@]}" --generate-notes --title "$TAG" "installer/mtg-sim-${TAG#v}-setup.exe" "deb/mtg-sim_${TAG#v}_amd64.deb" SHA256SUMS
+
+  clean-up: # on nightly, after its release; the only other job that can write
+    needs: release
+    if: github.ref_name == 'nightly'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency: # one clean-up at a time; a newer one waiting in place of an older one still deletes all that's old
+      group: release-nightly-cleanup
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Keep the newest 10 nightlies, and delete the older ones with their tags
+        run: | # a nightly is a pre-release named vX.Y.Z.N: a release is never deleted
+          gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1000 --json tagName,isPrerelease > releases.json
+          python3 - <<'EOF' > old-nightlies
+          import json, re
+          with open("releases.json", encoding="utf-8") as f:
+              releases = json.load(f)
+          nightlies = sorted((tuple(map(int, release["tagName"][1:].split("."))), release["tagName"]) for release in releases
+                             if release["isPrerelease"] and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+", release["tagName"]))
+          for _, tag in nightlies[:-10]:  # all but the newest 10, by version
+              print(tag)
+          EOF
+          while read -r tag <&3; do
+            if gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes; then
+              continue
+            fi
+            # Skipped if it's already deleted, by hand or by another clean-up. Any other failure stops the step.
+            listed=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName')
+            if grep -qxF "$tag" <<< "$listed"; then
+              echo "::error::The nightly $tag couldn't be deleted."
+              exit 1
+            fi
+            refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq '.[].ref')
+            if grep -qxF "refs/tags/$tag" <<< "$refs"; then
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" # its release is gone, not its tag
+            fi
+            echo "$tag was already deleted."
+          done 3< old-nightlies

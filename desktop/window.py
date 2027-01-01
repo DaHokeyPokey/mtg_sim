@@ -101,6 +101,13 @@ class SettingsDialog(FormDialog):
             line.addWidget(widget)
         self.api_key = look.plain_label(keystore.status(), "secondary")
         add_row(self.form, "Claude API &key:", self.new_key, line).addWidget(self.api_key)
+
+        self.nightly = look.CheckBox("Get &nightly builds", checked=settings.value("nightly", False, bool))
+        row = QVBoxLayout(spacing=4)
+        row.addWidget(self.nightly)
+        row.addWidget(look.plain_label("Check for updates then also offers test builds, made from each change before "
+                                       "the next release. They can have bugs.", "secondary"))
+        self.form.addLayout(row)
         self.finish()
 
     def change_key(self, change, *key):
@@ -123,7 +130,8 @@ class SettingsDialog(FormDialog):
         settings = self.new_settings()  # a new one for each try: a QSettings never forgets its first error
         values = {"forge_jar": typed_path(self.forge_jar.text()),
                   "matchup_folder": typed_path(self.matchup_folder.text()),
-                  "model": self.model.currentText().strip() or sealed_sim.DEFAULT_MODEL}
+                  "model": self.model.currentText().strip() or sealed_sim.DEFAULT_MODEL,
+                  "nightly": self.nightly.isChecked()}
         before = {key: settings.value(key) for key in values}  # None if it wasn't saved yet
         for key, value in values.items():
             settings.setValue(key, value)
@@ -533,8 +541,10 @@ class MainWindow(QMainWindow):
         look.announce(self, f"The test of {run.path.name} {ended}")
 
     def check_for_updates(self):
-        """Ask GitHub for the latest release. Only this click does: the app never checks by itself."""
-        self.start_update("Checking for updates...", self.show_release, updates.check)
+        """Ask GitHub for the latest release, or with Get nightly builds for the newest build. Only this click does: the
+        app never checks by itself."""
+        nightly = self.new_settings().value("nightly", False, bool)
+        self.start_update("Checking for updates...", self.show_release, updates.check, nightly)
 
     def start_update(self, doing, then, work, *args):
         """Check or download on a thread of its own, then hand what it returned to then."""

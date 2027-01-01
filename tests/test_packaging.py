@@ -4,11 +4,15 @@ release them, and the README.
 These read the checked-in files. build.yml's run on a pull request is what builds, installs and starts them."""
 import contextlib
 import io
+import json
+import os
 import re
+import tempfile
 import textwrap
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_ID = "{{683C6BA2-B52E-41DA-A740-0482848989B4}"  # never change it: a newer setup finds the installed app by it
@@ -39,6 +43,39 @@ def jobs(workflow):
 
 def heading(markdown, title):
     return re.search(rf"^#+ {title}\n(.*?)(?=^##|\Z)", markdown, re.M | re.S)[1]
+
+
+def run_python(step, heredoc, files, env):
+    """Run the Python of a workflow step's heredoc (heredoc is its first line, the one that starts it) in a new folder
+    holding files ({name: text}), with env added to the environment. Returns its exit code, what it printed, and the
+    folder's files as they are then."""
+    code = textwrap.dedent(re.search(rf"{re.escape(heredoc)}\n(.*?\n) *EOF(?:\n|\Z)", step, re.S)[1])
+    printed = io.StringIO()
+    with tempfile.TemporaryDirectory() as folder:
+        for name, text in files.items():
+            with open(Path(folder) / name, "w", encoding="utf-8", newline="") as file:
+                file.write(text)
+        with contextlib.chdir(folder), contextlib.redirect_stdout(printed), mock.patch.dict(os.environ, env):
+            try:
+                exec(code, {})
+                ended = 0
+            except SystemExit as exit:
+                ended = exit.code
+        kept = {path.name: path.read_bytes().decode("utf-8") for path in Path(folder).iterdir()}  # line ends as written
+    return ended, printed.getvalue(), kept
+
+
+def step_of(job, name):
+    """A job's step by its name."""
+    [step] = [step for step in re.split(r"\n      - ", job) if step.startswith(f"name: {name}\n")]
+    return step
+
+
+def assert_in_order(test, text, *parts):
+    for part in parts:
+        test.assertIn(part, text)
+    at = [text.index(part) for part in parts]
+    test.assertEqual(at, sorted(at), parts)
 
 
 class InstallerScriptTest(unittest.TestCase):
@@ -90,6 +127,18 @@ class InstallerScriptTest(unittest.TestCase):
         self.assertIn("SuppressibleMsgBox(", code)  # /SUPPRESSMSGBOXES answers it, so a silent run ends with code 1
         self.assertEqual(code.count("Result := False;"), 2)
 
+    def test_a_nightlys_four_numbers_are_compared_whole(self):
+        # StrToVersion reads up to four numbers, a missing one as 0, and ComparePackedVersion compares all four: so
+        # 0.1.0 (0.1.0.0) < 0.1.0.7 < 0.1.1 (0.1.1.0), as the app and dpkg order them. The script has no parsing of its
+        # own that could drop the fourth.
+        code = "\n".join(section(self.script, "Code"))
+        self.assertEqual(re.findall(r"StrToVersion\(([^,]+),", code), ["'{#AppVersion}'", "Installed"])
+        self.assertEqual(re.findall(r"ComparePackedVersion\((.*?)\)", code), ["InstalledVersion, ThisVersion"])
+        self.assertEqual(re.findall(r"\b(Pos|Copy|StrToInt|PackVersionComponents|Delete)\(", code), [])
+        self.assertIn("AppVersion={#AppVersion}", self.setup)  # DisplayVersion, as the upgrade reads it, and no
+        self.assertNotIn("VersionInfoVersion", self.script)  # VersionInfoVersion: Inno takes AppVersion's four numbers
+
+
     def test_every_setup_refuses_when_the_app_is_registered_but_its_version_cannot_be_read(self):
         code = "\n".join(section(self.script, "Code"))
         no_key = code.find("if not RegKeyExists(HKCU, Key) then\n    Exit;")  # nothing registered: a fresh install
@@ -100,6 +149,13 @@ class InstallerScriptTest(unittest.TestCase):
         self.assertLess(no_key, unreadable)
         self.assertLess(unreadable, message)
         self.assertLess(message, code.find("else if ComparePackedVersion"))  # refused before versions are compared
+
+
+class SpecTest(unittest.TestCase):
+    def test_the_exes_version_has_four_numbers_for_a_release_and_for_a_nightly(self):
+        [numbers] = re.findall(r"^    numbers = (.*?)  #", read("packaging/mtg_sim.spec"), re.M)
+        for version, expected in ("0.1.0", (0, 1, 0, 0)), ("0.1.0.7", (0, 1, 0, 7)):
+            self.assertEqual(eval(numbers, {"VERSION": version}), expected, version)
 
 
 class DebPackageTest(unittest.TestCase):
@@ -157,6 +213,56 @@ class BuildWorkflowTest(unittest.TestCase):
         self.assertRegex(self.workflow, r"\non:\n(  .*\n|\n)*  workflow_call:( #.*)?\n")
         self.assertIn("\npermissions:\n  contents: read\n", self.workflow)
         self.assertNotIn(": write", self.workflow)
+
+    def test_release_yml_names_the_version_to_build(self):
+        self.assertRegex(self.workflow, r"\n  workflow_call:( #.*)?\n    inputs:\n      version:\n"
+                                        r"        description: .*\n        type: string\n        required: true\n")
+        step = self.step("The version release.yml asks for, in this run's pyproject.toml only")
+        self.assertIn("if: inputs.version\n", step)  # a pull request's run or one by hand builds pyproject.toml's
+        self.assertIn("env:\n          VERSION: ${{ inputs.version }}\n", step)  # never in the script itself
+        # after uv sync --locked, which would refuse a pyproject.toml that uv.lock doesn't match, and before
+        # PyInstaller puts pyproject.toml in the app, and the version for iscc and the .deb is read from it
+        order = [self.steps.index(self.step(name)) for name in (
+            "Install PySide6 and PyInstaller from uv.lock", "The version release.yml asks for, in this run's pyproject.toml only",
+            "Build the app folder", "The version in pyproject.toml")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("uv run --no-sync pyinstaller", self.step("Build the app folder"))
+        self.assertEqual(self.workflow.count("uv sync"), 1)
+        self.assertNotRegex(self.workflow, r"\bgit (add|commit|push)\b")  # the version is never committed
+
+    def write_version(self, version, pyproject):
+        step = self.step("The version release.yml asks for, in this run's pyproject.toml only")
+        return run_python(step, "python - <<'EOF'", {"pyproject.toml": pyproject}, {"VERSION": version})
+
+    def test_the_version_from_release_yml_replaces_the_one_in_pyproject_toml_and_nothing_else(self):
+        pyproject = read("pyproject.toml")
+        for version in "0.1.0.7", "0.2.0":
+            for line_end in "\n", "\r\n":  # as checked out on Ubuntu, and maybe on Windows
+                with self.subTest(version, line_end=repr(line_end)):
+                    before = pyproject.replace("\n", line_end)
+                    ended, printed, kept = self.write_version(version, before)
+                    self.assertEqual(ended, 0, printed)
+                    self.assertEqual(tomllib.loads(kept["pyproject.toml"].replace("\r\n", "\n"))["project"]["version"],
+                                     version)
+                    self.assertEqual(kept["pyproject.toml"],
+                                     re.sub(r'(?m)^version = "[^"\r\n]*"', f'version = "{version}"', before))
+
+    def test_a_version_from_release_yml_that_is_not_X_Y_Z_or_X_Y_Z_N_fails_the_build(self):
+        pyproject = read("pyproject.toml")
+        for version in "0.1", "0.1.0.7.1", "0.1.0\n", " 0.1.0", "0.1.0-beta", '0.1.0"\nname = "x', "v0.1.0", "0.1.٧.0", "":
+            with self.subTest(version=version):
+                ended, printed, kept = self.write_version(version, pyproject)
+                self.assertEqual(ended, 1)
+                self.assertTrue(printed.startswith("::error::"), printed)
+                self.assertEqual(kept["pyproject.toml"], pyproject)
+
+    def test_a_pyproject_toml_without_exactly_one_version_line_fails_the_build(self):
+        for pyproject in '[project]\nname = "mtg-sim"\n', '[project]\nversion = "0.1.0"\n[tool.x]\nversion = "1.0.0"\n':
+            with self.subTest(pyproject=pyproject):
+                ended, printed, kept = self.write_version("0.1.0.7", pyproject)
+                self.assertEqual(ended, 1)
+                self.assertTrue(printed.startswith("::error::"), printed)
+                self.assertEqual(kept["pyproject.toml"], pyproject)
 
     def test_every_action_is_pinned(self):
         assert_actions_pinned(self, self.workflow)
@@ -327,24 +433,97 @@ class BuildWorkflowTest(unittest.TestCase):
 
 
 class ReleaseWorkflowTest(unittest.TestCase):
+    """release.yml: each push to nightly makes a nightly pre-release vX.Y.Z.N, and each push to main the release
+    vX.Y.Z from pyproject.toml."""
+
     @classmethod
     def setUpClass(cls):
         cls.workflow = read(".github/workflows/release.yml")
         cls.jobs = jobs(cls.workflow)
 
-    def test_the_installer_and_the_deb_are_built_from_the_tag_after_the_tag_check_then_attached(self):
-        self.assertEqual(list(self.jobs), ["check", "build", "release"])
-        self.assertIn("Check the tag matches the version in pyproject.toml", self.jobs["check"])
-        self.assertIn("needs: check\n", self.jobs["build"])
-        self.assertIn("uses: ./.github/workflows/build.yml\n", self.jobs["build"])
+    def step(self, job, name):
+        return step_of(self.jobs[job], name)
+
+    def test_it_runs_on_each_push_to_nightly_and_main_and_never_for_a_tag(self):
+        self.assertIn("\non:\n  push:\n    branches: [main, nightly]\n\n", self.workflow)
+        self.assertNotRegex(self.workflow.split("\njobs:\n", 1)[0], r"tags|workflow_dispatch|pull_request")
+
+    def test_every_push_gets_its_own_run_and_only_the_clean_up_waits_for_another(self):
+        # A limit on the workflow or on check, build or release would drop a waiting run, and with it a merge's release.
+        self.assertEqual(self.workflow.count("concurrency:"), 1)
+        self.assertRegex(self.jobs["clean-up"], r"\n    concurrency:( #.*)?\n      group: release-nightly-cleanup\n"
+                                                r"      cancel-in-progress: false\n")
+
+    def test_the_version_is_checked_then_built_and_install_checked_then_released(self):
+        self.assertEqual(list(self.jobs), ["check", "build", "release", "clean-up"])
+        check = self.jobs["check"]
+        self.assertIn("outputs:\n      version: ${{ steps.version.outputs.version }}\n", check)
+        self.assertIn("id: version\n", self.step("check", "The version to release"))
+        build = self.jobs["build"]
+        self.assertIn("needs: check\n", build)
+        self.assertIn("uses: ./.github/workflows/build.yml\n", build)  # which installs and starts them first
+        self.assertIn("with:\n      version: ${{ needs.check.outputs.version }}\n", build)
         release = self.jobs["release"]
-        self.assertIn("needs: build\n", release)
+        self.assertIn("needs: [check, build]\n", release)
+        self.assertIn("env:\n      TAG: v${{ needs.check.outputs.version }}\n", release)
         downloads = re.findall(rf"uses: actions/download-artifact({PIN})\n"
                                r"        with:\n          name: ([\w-]+)\n          path: ([\w-]+)\n", release)
         self.assertEqual([(name, path) for _, name, path in downloads], [("installer", "installer"), ("deb", "deb")])
         self.assertEqual(len({pin for pin, _, _ in downloads}), 1)  # both at one pin: Dependabot bumps them together
-        self.assertRegex(release, r'gh release create "\$TAG" .*"installer/mtg-sim-\$\{TAG#v\}-setup\.exe" '
-                                  r'"deb/mtg-sim_\$\{TAG#v\}_amd64\.deb" SHA256SUMS\n')
+
+    def version(self, branch, pyproject, run_number="7"):
+        """What the version step writes to GITHUB_OUTPUT on a push to branch: its exit code, what it printed, and the
+        output."""
+        step = self.step("check", "The version to release")
+        for name, value in ("BRANCH", "${{ github.ref_name }}"), ("RUN_NUMBER", "${{ github.run_number }}"):
+            self.assertIn(f"\n          {name}: {value}\n", step)
+        ended, printed, kept = run_python(step, "python3 - <<'EOF'", {"pyproject.toml": pyproject, "output": ""},
+                                          {"BRANCH": branch, "RUN_NUMBER": run_number, "GITHUB_OUTPUT": "output"})
+        return ended, printed, kept["output"].replace("\r\n", "\n")  # written in text mode: \r\n on Windows
+
+    def test_main_releases_pyproject_tomls_version_and_nightly_adds_the_run_number(self):
+        self.assertEqual(self.version("main", '[project]\nversion = "0.1.0"\n'), (0, "", "version=0.1.0\n"))
+        self.assertEqual(self.version("nightly", '[project]\nversion = "0.1.0"\n'), (0, "", "version=0.1.0.7\n"))
+        self.assertEqual(self.version("nightly", '[project]\nversion = "0.10.2"\n', "123"), (0, "", "version=0.10.2.123\n"))
+        with open(ROOT / "pyproject.toml", "rb") as file:
+            version = tomllib.load(file)["project"]["version"]
+        self.assertEqual(self.version("main", read("pyproject.toml"))[2], f"version={version}\n")
+
+    def test_a_pyproject_toml_version_that_is_not_X_Y_Z_fails_the_release(self):
+        for toml in '"0.1"', '"0.1.0.7"', '"0.1.0-beta"', '"v0.1.0"', '"0.1.0\\n"', '"0.1.٧"', "1":
+            for branch in "main", "nightly":
+                with self.subTest(toml, branch=branch):
+                    ended, printed, output = self.version(branch, f"[project]\nversion = {toml}\n")
+                    self.assertEqual((ended, output), (1, ""))
+                    self.assertTrue(printed.startswith("::error::The version in pyproject.toml, "), printed)
+                    self.assertIn(", isn't three numbers (X.Y.Z).", printed)
+                    self.assertEqual(printed.count("\n"), 1)  # one line: a version can't add a workflow command
+
+    def test_a_version_that_is_already_released_fails_plainly_before_anything_is_built(self):
+        step = self.step("check", "Fail if this version is already released")
+        self.assertIn("env:\n          TAG: v${{ steps.version.outputs.version }}\n", step)
+        # git ls-remote ends with 2 when the tag isn't there: any other failure stops the release too. It asks GitHub
+        # by the repository's address, so the release job, which has no checkout, asks the same way.
+        assert_in_order(self, step,
+                        'git ls-remote --exit-code --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/$TAG" '
+                        '|| code=$?',
+                        'if [ "$code" = 0 ]; then',
+                        'echo "::error::$TAG is already released; bump the version in pyproject.toml"\n            exit 1\n',
+                        'if [ "$code" != 2 ]; then',
+                        'echo "::error::Couldn\'t ask GitHub whether $TAG is already released (git ls-remote ended with '
+                        'code $code)."\n            exit 1\n')
+        steps = re.split(r"\n      - ", self.jobs["check"])
+        self.assertLess(steps.index(self.step("check", "The version to release")), steps.index(step))
+
+    def test_the_release_job_checks_the_tag_again_just_before_it_makes_it(self):
+        # so a release is never attached to a tag pushed by hand while the version was built
+        check = self.step("check", "Fail if this version is already released")
+        again = self.step("release", "Fail if this version is already released")
+        script = re.compile(r"\n        run: \|[^\n]*\n(.*)", re.S)
+        self.assertEqual(script.search(again)[1].rstrip(), script.search(check)[1].rstrip())  # word for word
+        steps = re.split(r"\n      - ", self.jobs["release"])
+        create = self.step("release", "Create the release and its tag, with the installer, the .deb and SHA256SUMS")
+        self.assertEqual(steps.index(again) + 1, steps.index(create))
 
     def test_the_release_attaches_sha256sums_of_the_installer_and_the_deb_it_attaches(self):
         # sha256sum run in each file's folder, so each line has the bare name of the file as attached
@@ -355,12 +534,89 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertLess(added, release.index("gh release create"))
         self.assertEqual(re.findall(r">+ *SHA256SUMS", release), ["> SHA256SUMS", ">> SHA256SUMS"])  # nothing else writes it
 
-    def test_only_the_job_that_uploads_can_write(self):
+    def test_the_release_makes_its_tag_at_the_pushed_commit_and_a_nightly_is_a_pre_release_never_the_latest(self):
+        step = self.step("release", "Create the release and its tag, with the installer, the .deb and SHA256SUMS")
+        assert_in_order(self, step, "nightly=()", 'if [ "$GITHUB_REF_NAME" = nightly ]; then',
+                        "nightly=(--prerelease --latest=false)", "fi",
+                        'gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" "${nightly[@]}" '
+                        '--generate-notes --title "$TAG" "installer/mtg-sim-${TAG#v}-setup.exe" '
+                        '"deb/mtg-sim_${TAG#v}_amd64.deb" SHA256SUMS\n')
+        self.assertNotIn("--verify-tag", self.workflow)  # the tag is made with the release
+        self.assertEqual(self.workflow.count("gh release create"), 1)
+
+    def old_nightlies(self, *releases):
+        """The tags the clean-up deletes, given gh release list's answer."""
+        step = self.step("clean-up", "Keep the newest 10 nightlies, and delete the older ones with their tags")
+        ended, printed, _ = run_python(step, "python3 - <<'EOF' > old-nightlies",
+                                       {"releases.json": json.dumps(releases)}, {})
+        self.assertEqual(ended, 0)
+        return printed.splitlines()
+
+    def test_only_the_newest_10_nightlies_by_version_are_kept(self):
+        # as numbers: v0.1.0.10 is newer than v0.1.0.9, and every 0.1.1.N newer than every 0.1.0.N
+        nightlies = [*(f"v0.1.0.{n}" for n in range(2, 12)), "v0.1.1.12", "v0.1.1.13"]
+        listed = [{"tagName": tag, "isPrerelease": True} for tag in reversed(nightlies)]
+        self.assertEqual(self.old_nightlies(*listed), ["v0.1.0.2", "v0.1.0.3"])
+        self.assertEqual(self.old_nightlies(*listed[::-1]), ["v0.1.0.2", "v0.1.0.3"])  # whatever the list's order
+        self.assertEqual(self.old_nightlies(*listed[:10]), [])
+        self.assertEqual(self.old_nightlies(), [])
+
+    def test_the_clean_up_never_deletes_a_release_or_a_pre_release_not_named_like_a_nightly(self):
+        kept = [{"tagName": "v0.0.1", "isPrerelease": False}, {"tagName": "v0.0.1.1", "isPrerelease": False},
+                {"tagName": "v0.0.2", "isPrerelease": True}, {"tagName": "v0.0.2.1.1", "isPrerelease": True},
+                {"tagName": "nightly", "isPrerelease": True}, {"tagName": "v0.0.٣.1", "isPrerelease": True},
+                {"tagName": "0.0.3.1", "isPrerelease": True}]
+        nightlies = [{"tagName": f"v0.1.0.{n}", "isPrerelease": True} for n in range(1, 12)]
+        self.assertEqual(self.old_nightlies(*kept, *nightlies), ["v0.1.0.1"])
+
+    def test_the_clean_up_is_a_job_of_its_own_only_for_nightly_after_the_release_and_deletes_the_tags_too(self):
+        job = self.jobs["clean-up"]
+        self.assertTrue(job.startswith("    needs: release\n"), job)  # not after a release that failed
+        self.assertIn("\n    if: github.ref_name == 'nightly'\n", job)
+        step = self.step("clean-up", "Keep the newest 10 nightlies, and delete the older ones with their tags")
+        assert_in_order(self, step, 'gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1000 '
+                                    "--json tagName,isPrerelease > releases.json\n",
+                        "python3 - <<'EOF' > old-nightlies\n",
+                        "while read -r tag <&3; do\n",  # from its own descriptor: no command in the loop can eat the list
+                        'if gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes; then\n',
+                        "done 3< old-nightlies")
+        self.assertEqual(self.workflow.count("gh release delete"), 1)
+        self.assertNotIn("nightlies", self.jobs["release"])
+
+    def test_a_nightly_that_is_already_deleted_is_skipped_and_any_other_failure_stops_the_clean_up(self):
+        step = self.step("clean-up", "Keep the newest 10 nightlies, and delete the older ones with their tags")
+        assert_in_order(self, step,
+                        'if gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes; then\n'
+                        "              continue\n",
+                        "listed=$(gh release list --repo \"$GITHUB_REPOSITORY\" --limit 1000 --json tagName --jq "
+                        "'.[].tagName')\n",
+                        'if grep -qxF "$tag" <<< "$listed"; then\n'
+                        '              echo "::error::The nightly $tag couldn\'t be deleted."\n'
+                        "              exit 1\n",
+                        "refs=$(gh api \"repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag\" --jq '.[].ref')\n",
+                        'if grep -qxF "refs/tags/$tag" <<< "$refs"; then\n'
+                        '              gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag"',
+                        'echo "$tag was already deleted."\n')
+        # A look-up that fails ends the step: its answer is assigned, where bash -e stops on the failure, and never
+        # piped into grep, where the failure would read as "not there".
+        self.assertNotRegex(step, r"\bgh [^\n]*\|")
+
+    def test_only_the_release_and_clean_up_jobs_can_write(self):
         self.assertIn("\npermissions: {}\n", self.workflow)
-        self.assertEqual(self.workflow.count("contents: write"), 1)
-        self.assertIn("permissions:\n      contents: write", self.jobs["release"])
+        self.assertEqual(self.workflow.count("contents: write"), 2)
+        self.assertEqual(self.workflow.count("permissions:"), 5)  # the top, and each job's own
+        for name in "release", "clean-up":
+            self.assertIn("\n    permissions:\n      contents: write\n", self.jobs[name], name)
+            self.assertIn("\n    env:\n", self.jobs[name], name)
+            self.assertIn("\n      GH_TOKEN: ${{ github.token }}\n", self.jobs[name], name)
         for name in "check", "build":
             self.assertIn("permissions:\n      contents: read\n", self.jobs[name], name)
+        self.assertEqual(self.workflow.count("GH_TOKEN"), 2)
+
+    def test_no_value_is_put_into_a_script_by_an_expression(self):
+        for line in self.workflow.splitlines():
+            if "${{" in line:  # only in env:, with:, outputs:, if: and the concurrency group
+                self.assertRegex(line, r"^\s+(- )?[\w-]+: .*\$\{\{|^\s+if: ", line)
 
     def test_every_action_is_pinned(self):
         assert_actions_pinned(self, self.workflow)
@@ -458,6 +714,28 @@ class ReadmeTest(unittest.TestCase):
         self.assertRegex(checks, r"\n\d\. Check the release on GitHub\..*`mtg-sim-X\.Y\.Z-setup\.exe`.*`mtg-sim_X\.Y\.Z_amd64\.deb`"
                                  r".*`SHA256SUMS`.*\*\*Help > Check for updates\*\*")
 
+    def test_the_releases_section_describes_nightly_builds_and_releases_made_on_merge(self):
+        releases = heading(self.readme, "Releases")
+        for words in ("each merge into `nightly`", "`vX.Y.Z.N`", "run number", "never marked as the latest release",
+                      "never commits it", "`0.1.0` < `0.1.0.7` < `0.1.1`", "newest 10", "deleted with their tags",
+                      "Releases are never deleted", "each merge into `main`", "publishes nothing",
+                      '"vX.Y.Z is already released; bump the version in pyproject.toml"', "The merge makes the release.",
+                      "Every merge gets its own release", "published out of order", "still order by version"):
+            self.assertIn(words, releases)
+        for words in "one at a time", "keeps only the newest":
+            self.assertNotIn(words, releases)  # no merge waits for another, so none loses its release
+        self.assertIn('echo "::error::$TAG is already released; bump the version in pyproject.toml"',
+                      read(".github/workflows/release.yml"))  # the message the README quotes
+        for words in "git tag", "git push":
+            self.assertNotIn(words, releases)  # the release makes its tag
+
+    def test_the_ci_section_describes_what_runs_on_a_push_to_nightly_and_to_main(self):
+        ci = heading(self.readme, "Continuous integration")
+        for words in ("`.github/workflows/release.yml` runs on every push to `nightly` and to `main`", "`X.Y.Z.N`",
+                      "already released", "for that run only", "newest 10", "one clean-up at a time",
+                      "skipping any that is already deleted", "Only its release and clean-up jobs can write"):
+            self.assertIn(words, ci)
+
     def test_the_update_section_covers_the_app_and_updating_by_hand(self):
         self.assertIn('CHECK_FOR_UPDATES = "Check for &updates..."', read("desktop/window.py"))  # in the Help menu
         update = heading(self.readme, "Update the app")
@@ -467,8 +745,11 @@ class ReadmeTest(unittest.TestCase):
                       "choose **Install and close** again", "without `ANTHROPIC_API_KEY`",
                       "`sudo apt install`", "never asks for admin rights", "By hand",
                       "[Install on Windows](#install-on-windows)", "[Install on Ubuntu](#install-on-ubuntu)",
-                      "settings, matchups and `run/` folders stay"):
+                      "settings, matchups and `run/` folders stay", "not named `vX.Y.Z` or `vX.Y.Z.N`",
+                      "**Get nightly builds**", "off by default", "nightly pre-releases included", "can have bugs",
+                      "`mtg-sim-X.Y.Z.N-setup.exe`", "[Releases](#releases)"):
             self.assertIn(words, update)
+        self.assertIn('"Get &nightly builds"', read("desktop/window.py"))  # in File > Settings
         for title in "Install on Windows", "Install on Ubuntu":
             self.assertIn("[Update the app](#update-the-app)", heading(self.readme, title), title)
 
@@ -476,7 +757,7 @@ class ReadmeTest(unittest.TestCase):
         folder = heading(self.readme, "Build the app folder")
         self.assertIn("the fonts with their licenses, and `pyproject.toml` for the app's version", folder)
         self.assertIn("ends with code 0, or with 1 if the fonts didn't load, or if the app's version couldn't be read "
-                      "from that `pyproject.toml` or isn't three numbers, X.Y.Z.", folder)
+                      "from that `pyproject.toml` or isn't X.Y.Z, or a nightly build's X.Y.Z.N.", folder)
 
 
 if __name__ == "__main__":

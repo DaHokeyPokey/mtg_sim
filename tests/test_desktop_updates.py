@@ -105,8 +105,19 @@ class CheckForUpdatesTest(unittest.TestCase):
         app.processEvents()
         self.check.assert_not_called()  # no check at startup
         self.check_for_updates()
-        self.check.assert_called_once_with()
+        self.check.assert_called_once_with(False)  # the latest release only: Get nightly builds is off
         self.download.assert_not_called()
+
+    def test_the_check_takes_nightly_builds_only_when_get_nightly_builds_is_ticked(self):
+        settings = self.window.new_settings()
+        for saved, nightly in ((None, False), (True, True), (False, False)):
+            with self.subTest(saved=saved):
+                if saved is not None:
+                    settings.setValue("nightly", saved)  # as Settings' OK saves it
+                    settings.sync()
+                self.check.reset_mock()
+                self.press(self.check_for_updates(), "Not now")
+                self.check.assert_called_once_with(nightly)
 
     def test_up_to_date(self):
         self.check.return_value = "0.1.0", None
@@ -119,7 +130,7 @@ class CheckForUpdatesTest(unittest.TestCase):
         self.download.assert_not_called()
 
     def test_one_check_or_download_at_a_time_and_the_menu_says_which(self):
-        self.check.side_effect = lambda: self.go_on.wait(10) and ("0.1.0", WINDOWS)
+        self.check.side_effect = lambda nightly: self.go_on.wait(10) and ("0.1.0", WINDOWS)
         self.window.update_action.trigger()
         self.assertFalse(self.window.update_action.isEnabled())
         self.assertEqual(self.window.update_action.text(), "Checking for updates...")

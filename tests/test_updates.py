@@ -27,6 +27,7 @@ REAL_OPENER = updates.OPENER
 REDIRECTED = "GitHub sent the app on to an address that isn't https, so the app stopped there."
 
 LATEST = "https://api.github.com/repos/DaHokeyPokey/mtg_sim/releases/latest"
+RELEASES = "https://api.github.com/repos/DaHokeyPokey/mtg_sim/releases?per_page=30"  # for Get nightly builds
 NOTES = "https://github.com/DaHokeyPokey/mtg_sim/releases/tag/v0.2.0"
 BASE = "https://github.com/DaHokeyPokey/mtg_sim/releases/download/v0.2.0/"
 EXE, DEB = "mtg-sim-0.2.0-setup.exe", "mtg-sim_0.2.0_amd64.deb"
@@ -43,6 +44,17 @@ def answer(tag="v0.2.0", names=(EXE, DEB, "SHA256SUMS"), base=BASE, notes=NOTES)
     """GitHub's answer for the latest release, with what the app reads of it."""
     return {"tag_name": tag, "html_url": notes, "name": tag, "draft": False, "prerelease": False,
             "assets": [{"name": name, "browser_download_url": base + name, "size": 1} for name in names]}
+
+
+def nightly_base(version):
+    return f"https://github.com/DaHokeyPokey/mtg_sim/releases/download/v{version}/"
+
+
+def nightly(version):
+    """A nightly pre-release as GitHub lists it, with its installer, .deb and SHA256SUMS."""
+    names = f"mtg-sim-{version}-setup.exe", f"mtg-sim_{version}_amd64.deb", "SHA256SUMS"
+    return {**answer(f"v{version}", names, nightly_base(version),
+                     f"https://github.com/DaHokeyPokey/mtg_sim/releases/tag/v{version}"), "prerelease": True}
 
 
 class GitHub(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
@@ -127,17 +139,18 @@ class VersionTest(UpdatesTest):
         with open(ROOT / "pyproject.toml", "rb") as file:
             self.assertEqual(APP_VERSION(), tomllib.load(file)["project"]["version"])
 
-    def test_a_version_that_is_not_three_numbers_is_refused_and_named(self):
+    def test_a_version_that_is_not_three_or_four_numbers_is_refused_and_named(self):
         path = self.temp / "pyproject.toml"
         with mock.patch.object(updates, "PYPROJECT", path), mock.patch.object(updates, "app_version", APP_VERSION):
-            path.write_text('[project]\nversion = "0.10.0"\n', encoding="utf-8")
-            self.assertEqual(updates.app_version(), "0.10.0")
-            for toml, found in (('"1.x.3"', "'1.x.3'"), ('"1.2"', "'1.2'"), ('"1.2.3.4"', "'1.2.3.4'"), ('""', "''"),
-                                ("1", "1")):
+            for version in "0.10.0", "0.1.0.7":  # a release, and a nightly build: release.yml adds run_number
+                path.write_text(f'[project]\nversion = "{version}"\n', encoding="utf-8")
+                self.assertEqual(updates.app_version(), version)
+            for toml, found in (('"1.x.3"', "'1.x.3'"), ('"1.2"', "'1.2'"), ('"1.2.3.4.5"', "'1.2.3.4.5'"),
+                                ('"1.2.3."', "'1.2.3.'"), ('"1.2.3.x"', "'1.2.3.x'"), ('""', "''"), ("1", "1")):
                 with self.subTest(version=toml):
                     path.write_text(f"[project]\nversion = {toml}\n", encoding="utf-8")
-                    message = (f"The app's version in {path} is {found}, not three numbers (X.Y.Z), so the app can't "
-                               "compare it with GitHub's releases.")
+                    message = (f"The app's version in {path} is {found}, not three or four numbers (X.Y.Z or "
+                               "X.Y.Z.N), so the app can't compare it with GitHub's releases.")
                     for work in updates.app_version, updates.check:  # what Check for updates shows
                         with self.assertRaises(SimError) as refused:
                             work()
@@ -155,7 +168,12 @@ class VersionTest(UpdatesTest):
     def test_versions_are_compared_as_numbers(self):
         for mine, tag, newer in (("0.1.0", "v0.1.0", False), ("0.1.0", "v0.0.9", False), ("0.1.0", "v0.1.1", True),
                                  ("0.1.0", "v0.2.0", True), ("0.9.0", "v0.10.0", True), ("0.10.0", "v0.9.9", False),
-                                 ("1.2.3", "v1.2.10", True), ("2.0.0", "v1.99.99", False), ("0.1.0", "v1.0.0", True)):
+                                 ("1.2.3", "v1.2.10", True), ("2.0.0", "v1.99.99", False), ("0.1.0", "v1.0.0", True),
+                                 # a nightly is X.Y.Z.N: after X.Y.Z, before the next release
+                                 ("0.1.0", "v0.1.0.7", True), ("0.1.0.7", "v0.1.0", False),
+                                 ("0.1.0.7", "v0.1.0.7", False), ("0.1.0.7", "v0.1.0.10", True),
+                                 ("0.1.0.10", "v0.1.0.9", False), ("0.1.0.7", "v0.1.1", True),
+                                 ("0.1.1", "v0.1.0.99", False), ("0.1.1", "v0.1.1.1", True)):
             with self.subTest(mine=mine, tag=tag):
                 updates.app_version.return_value = mine
                 self.serve_answer(tag=tag, names=())
@@ -199,11 +217,16 @@ class CheckTest(UpdatesTest):
         [request] = self.github.requests
         self.assert_nothing_about_the_user(request)
 
-    def test_a_tag_that_is_not_vX_Y_Z_fails_the_check(self):
-        for tag in ("0.2.0", "v0.2", "v0.2.0.1", "v0.2.0-beta", "V0.2.0", "v0.2.0 ", "nightly", "", "v٠.2.0", 20, None):
+    def test_a_tag_that_is_not_vX_Y_Z_or_vX_Y_Z_N_fails_the_check(self):
+        for tag in ("0.2.0", "v0.2", "v0.2.0.1.1", "v0.2.0.", "v0.2.0-beta", "V0.2.0", "v0.2.0 ", "nightly", "",
+                    "v٠.2.0", "v0.2.0.٧", 20, None):
             with self.subTest(tag=tag):
                 self.serve_answer(tag=tag)
-                self.assert_refused("isn't named like a version (vX.Y.Z)", updates.check)
+                self.assert_refused("isn't named like a version (vX.Y.Z or vX.Y.Z.N)", updates.check)
+
+    def test_a_nightly_tag_is_a_version_too(self):
+        self.serve_answer(tag="v0.1.0.7", names=())
+        self.assertEqual(updates.check()[1].version, "0.1.0.7")
 
     def test_network_and_github_errors_are_plain_messages(self):
         for served, words in (
@@ -242,6 +265,89 @@ class CheckTest(UpdatesTest):
         listed["assets"][-1]["browser_download_url"] = "http://example.com/SHA256SUMS"
         self.serve(**{LATEST: json.dumps(listed).encode()})
         self.assert_refused("GitHub's answer wasn't what the app expected", updates.check)
+
+
+class NightlyTest(UpdatesTest):
+    """With Get nightly builds ticked, the check reads GitHub's list of recent releases and takes the newest version,
+    nightly pre-releases included. Unticked, it reads only the latest release, which is never a nightly."""
+
+    def serve_list(self, *releases):
+        self.serve(**{RELEASES: json.dumps(releases).encode()})
+
+    def test_up_to_date_with_the_release_a_newer_nightly_is_offered_only_when_ticked(self):
+        self.serve_answer(tag="v0.1.0")  # the latest release is the app's own version
+        self.serve_list(nightly("0.1.0.7"), answer(tag="v0.1.0"))
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": FAKE_KEY, "GITHUB_TOKEN": "ghp_fake"}):
+            self.assertEqual(updates.check(False), ("0.1.0", None))
+            self.assertEqual(self.github.urls(), [LATEST])
+            self.github.requests.clear()
+            current, release = updates.check(True)
+        self.assertEqual(current, "0.1.0")
+        base = nightly_base("0.1.0.7")
+        self.assertEqual(release, updates.Release("0.1.0.7", "https://github.com/DaHokeyPokey/mtg_sim/releases/tag/v0.1.0.7",
+                                                   "mtg-sim-0.1.0.7-setup.exe", base + "mtg-sim-0.1.0.7-setup.exe",
+                                                   base + "SHA256SUMS"))
+        self.assertEqual(self.github.urls(), [RELEASES])  # once, and not the latest release as well
+        [request] = self.github.requests
+        self.assert_nothing_about_the_user(request)
+
+    def test_the_newest_version_wins_whatever_the_order_of_the_list(self):
+        for listed, newest in (((nightly("0.1.0.9"), answer(tag="v0.1.1"), nightly("0.1.0.10"), answer(tag="v0.1.0")),
+                                "0.1.1"),
+                               ((nightly("0.1.0.9"), nightly("0.1.1.12"), answer(tag="v0.1.1"), nightly("0.1.0.10")),
+                                "0.1.1.12"),
+                               ((nightly("0.1.0.9"), nightly("0.1.0.10"), nightly("0.1.0.8")), "0.1.0.10")):  # 10 after 9
+            with self.subTest(newest):
+                self.serve_list(*listed)
+                self.assertEqual(updates.check(True)[1].version, newest)
+
+    def test_drafts_and_tags_that_are_not_versions_are_skipped(self):
+        skipped = {**nightly("0.3.0.1"), "draft": True}, {**answer(tag="nightly"), "prerelease": True}, \
+            answer(tag="v0.4"), answer(tag=None), answer(tag="v0.5.0.1.1")
+        self.serve_list(*skipped, nightly("0.1.0.7"))
+        self.assertEqual(updates.check(True)[1].version, "0.1.0.7")
+        for listed in skipped, ():
+            with self.subTest(listed=listed):
+                self.serve_list(*listed)
+                self.assertEqual(updates.check(True), ("0.1.0", None))
+
+    def test_the_app_on_a_nightly_is_offered_the_release_after_it_and_not_an_older_one(self):
+        updates.app_version.return_value = "0.1.0.7"
+        self.serve_list(nightly("0.1.0.7"), nightly("0.1.0.6"), answer(tag="v0.1.0"))
+        self.assertEqual(updates.check(True), ("0.1.0.7", None))
+        self.serve_answer(tag="v0.1.0")
+        self.assertEqual(updates.check(False), ("0.1.0.7", None))
+        self.serve_list(answer(tag="v0.1.1"), nightly("0.1.0.9"))
+        self.assertEqual(updates.check(True)[1].version, "0.1.1")
+        self.serve_answer(tag="v0.1.1")
+        self.assertEqual(updates.check(False)[1].version, "0.1.1")
+
+    def test_a_list_the_app_does_not_expect_fails_the_check(self):
+        for served in (b"<html>rate limited</html>", b"{}", json.dumps(answer()).encode(), b'"v0.2.0"', b"[1]",
+                       b'[["v0.2.0"]]', json.dumps([{"tag_name": "v0.2.0"}]).encode(),  # no draft
+                       json.dumps([nightly("0.2.0.1"), {"draft": False}]).encode(),  # no tag
+                       json.dumps([{**nightly("0.2.0.1"), "assets": None}]).encode(),
+                       json.dumps([{**nightly("0.2.0.1"), "html_url": "http://github.com/x"}]).encode()):
+            with self.subTest(served=served):
+                self.serve(**{RELEASES: served})
+                self.assert_refused("GitHub's answer wasn't what the app expected", updates.check, True)
+
+    def test_a_nightlys_download_is_checked_against_its_sha256sums_like_a_releases(self):
+        files = {"mtg-sim-0.1.0.7-setup.exe": b"MZ a fake nightly installer",
+                 "mtg-sim_0.1.0.7_amd64.deb": b"!<arch> a fake nightly .deb"}
+        base = nightly_base("0.1.0.7")
+        self.serve_list(nightly("0.1.0.7"))
+        self.serve(**{base + "SHA256SUMS": sums(files), **{base + name: data for name, data in files.items()}})
+        for name, machine, file in ("Windows", "AMD64", "mtg-sim-0.1.0.7-setup.exe"), \
+                                   ("Linux", "x86_64", "mtg-sim_0.1.0.7_amd64.deb"):
+            with self.subTest(name), self.system(name, machine):
+                _, release = updates.check(True)
+                self.assertEqual(release.file, file)
+                self.assertEqual(updates.download(release).read_bytes(), files[file])
+        self.serve(**{base + "mtg-sim-0.1.0.7-setup.exe": b"MZ a broken download"})
+        self.assert_refused("doesn't match its checksum", updates.download, updates.check(True)[1])
+        self.assertEqual(updates.apt_command(PurePosixPath("/tmp/x/mtg-sim_0.1.0.7_amd64.deb")),
+                         "sudo apt install /tmp/x/mtg-sim_0.1.0.7_amd64.deb")
 
 
 class DownloadTest(UpdatesTest):
