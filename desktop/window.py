@@ -1,4 +1,5 @@
 """The desktop app's main window with the list of matchups, and its dialogs."""
+import html
 from datetime import datetime
 from pathlib import Path
 
@@ -10,10 +11,12 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDial
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 import sealed_sim
-from desktop import look, matchups, sim_tab, sims
+from desktop import look, matchups, sim_tab, sims, updates
 from desktop.chat_panel import Chats
 from desktop.matchup_page import MatchupPage, Task, add_row, has_key, heading, key_notice
 from sealed_sim import SimError
+
+CHECK_FOR_UPDATES = "Check for &updates..."
 
 
 def typed_path(text):
@@ -368,6 +371,8 @@ class MainWindow(QMainWindow):
         self.setMinimumWidth(560)
         self.resize(QSize(1280, 760).boundedTo(self.screen().availableSize()))
         self.settings_action = self.menuBar().addMenu("&File").addAction("&Settings...", self.open_settings)
+        self.update_action = self.menuBar().addMenu("&Help").addAction(CHECK_FOR_UPDATES, self.check_for_updates)
+        self.updating = None  # the Task of the update check or download that is running; only one at a time
         self.page = None  # the open matchup
         self.list = MatchupList()
         self.list.new_button.clicked.connect(lambda: self.edit_matchup(None))
@@ -494,6 +499,91 @@ class MainWindow(QMainWindow):
         if run.error:
             ended = f"failed. {run.error.partition('\n')[0]}"
         look.announce(self, f"The test of {run.path.name} {ended}")
+
+    def check_for_updates(self):
+        """Ask GitHub for the latest release. Only this click does: the app never checks by itself."""
+        self.start_update("Checking for updates...", self.show_release, updates.check)
+
+    def start_update(self, doing, then, work, *args):
+        """Check or download on a thread of its own, then hand what it returned to then."""
+        self.update_action.setEnabled(False)
+        self.update_action.setText(doing)
+        look.announce(self, doing)
+        self.updating = Task()
+        self.updating.then = then
+        self.updating.finished.connect(self.finish_update)
+        self.updating.start(work, *args)
+
+    def finish_update(self):
+        task, self.updating = self.updating, None
+        self.update_action.setText(CHECK_FOR_UPDATES)
+        self.update_action.setEnabled(True)
+        if task.error:
+            self.update_box(task.error, icon=QMessageBox.Icon.Warning)
+        else:
+            task.then(task.result)
+
+    def update_box(self, text, yes=None, then=None, no="Not now", rich=False, icon=QMessageBox.Icon.Information):
+        """Show a message about the update, with Close, or with the button yes that calls then and the button no."""
+        box = QMessageBox(icon, "Check for updates", text, QMessageBox.StandardButton.Close, self)
+        box.setTextFormat(Qt.TextFormat.RichText if rich else Qt.TextFormat.PlainText)
+        box.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)  # the link, and text to copy
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        if yes:
+            box.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
+            box.button(QMessageBox.StandardButton.Ok).setText(yes)
+            box.button(QMessageBox.StandardButton.Cancel).setText(no)
+            box.button(QMessageBox.StandardButton.Ok).clicked.connect(then)
+        box.open()
+
+    def show_release(self, result):
+        current, release = result
+        if not release:
+            self.update_box(f"You have version {current}. No newer version has been released.")
+            return
+        # rich text for the link: the version is digits and dots, and the rest is escaped
+        text = (f"<p>Version {release.version} is out. You have version {html.escape(current)}.</p>"
+                f'<p><a href="{html.escape(release.notes)}">What\'s new in version {release.version}</a></p>')
+        if not release.file:
+            self.update_box(text + "<p>It has no download for this system.</p>", rich=True)
+            return
+        self.update_box(text + "<p>Download it?</p>", "Download", lambda: self.download_update(release), rich=True)
+
+    def download_update(self, release):
+        self.start_update(f"Downloading version {release.version}...", lambda path: self.downloaded(release, path),
+                          updates.download, release)
+
+    def downloaded(self, release, path):
+        """On Windows, ask, then start the installer and close. On Ubuntu, show the command that installs the .deb."""
+        if path.suffix == ".exe":
+            self.update_box(f"The installer for version {release.version} is downloaded and matches its checksum. "
+                            "Start it now? The app closes so the installer can replace it. Your settings and "
+                            "matchups stay.", "Install and close", lambda: self.install(path))
+            return
+        command = updates.apt_command(path)
+        self.update_box(f"Version {release.version} is downloaded and matches its checksum. To install it, run this "
+                        f"in a terminal, then start the app again:\n\n{command}", "Copy the command",
+                        lambda: QApplication.clipboard().setText(command), no="Close")
+
+    def install(self, path):
+        """Start the installer and close, but only when no build or test is running: what closeEvent would ask about.
+        Until then it asks to wait, and Install and close there tries again."""
+        waiting = []
+        if self.building:
+            waiting.append("Claude is still building decks.")
+        if self.testing:
+            waiting.append(f"{self.testing.path.name} is still being tested. You can cancel the test on its Test tab.")
+        if waiting:
+            self.update_box(" ".join(waiting) + " The installer hasn't started, because it closes the app. Choose "
+                            "Install and close again when that's done.", "Install and close",
+                            lambda: self.install(path), icon=QMessageBox.Icon.Warning)
+            return
+        try:
+            updates.start_installer(path)
+        except OSError as error:
+            self.update_box(matchups.explain(error), icon=QMessageBox.Icon.Warning)
+            return
+        self.close()
 
     def closeEvent(self, event):
         if not self.testing and (self.leaving or not self.building):

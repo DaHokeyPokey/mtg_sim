@@ -1,7 +1,8 @@
 # PyInstaller spec for the desktop app. Run it from the repo root:
 #   uv run --group build pyinstaller --noconfirm packaging/mtg_sim.spec
-# It makes dist/mtg_sim/, a folder that runs without Python: the app, the engine it imports, PySide6, and the fonts
-# with their licenses. Nothing else goes in: no API key, settings, run/ output, pool files or Forge logs.
+# It makes dist/mtg_sim/, a folder that runs without Python: the app, the engine it imports, PySide6, the fonts with
+# their licenses, and pyproject.toml for the app's version. Nothing else goes in: no API key, settings, run/ output,
+# pool files or Forge logs.
 import sys
 import tomllib
 from pathlib import Path
@@ -14,7 +15,8 @@ with open(ROOT / "pyproject.toml", "rb") as file:
 FONTS = ["Cinzel.ttf", "Cinzel-OFL.txt", "CormorantGaramond.ttf", "CormorantGaramond-OFL.txt"]
 
 a = Analysis([str(ROOT / "desktop" / "__main__.py")], pathex=[str(ROOT)],
-             datas=[(str(ROOT / "desktop" / "fonts" / name), "desktop/fonts") for name in FONTS])
+             datas=[*((str(ROOT / "desktop" / "fonts" / name), "desktop/fonts") for name in FONTS),
+                    (str(ROOT / "pyproject.toml"), ".")])  # at the top, next to desktop/: updates.PYPROJECT
 
 version_info = None
 if sys.platform == "win32":  # the version in the .exe's properties

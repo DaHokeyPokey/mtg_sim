@@ -72,9 +72,21 @@ runpy.run_module("desktop", run_name="__main__")
 """
 
 
+# Runs python -m desktop --self-test with the pyproject.toml in argv[1], offline: a check or a download would fail.
+VERSION_FROM = """
+import runpy, sys
+from pathlib import Path
+from desktop import updates
+updates.PYPROJECT = Path(sys.argv.pop(1))
+updates.check = updates.download = updates.OPENER = None
+runpy.run_module("desktop", run_name="__main__")
+"""
+
+
 @unittest.skipUnless(importlib.util.find_spec("PySide6"), "PySide6 isn't installed")
 class SelfTestTest(unittest.TestCase):
-    """The check of the built app runs its self-test, so it must end by itself, and fail if the fonts don't load."""
+    """The check of the built app runs its self-test, so it must end by itself, and fail if the fonts don't load or
+    the app's version can't be read."""
 
     def self_test(self, *command):
         return subprocess.run([sys.executable, *command, "--self-test"], cwd=ROOT, capture_output=True, text=True,
@@ -96,6 +108,21 @@ class SelfTestTest(unittest.TestCase):
                     done = self.self_test("-c", FONTS_FROM, str(fonts))
                     self.assertEqual(done.returncode, 1)
                     self.assertIn(f"The app's fonts didn't load from {fonts}.", done.stderr)
+
+    def test_the_self_test_reads_the_apps_version_from_where_check_for_updates_reads_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            good = Path(folder) / "good.toml"
+            good.write_text('[project]\nversion = "0.2.0"\n', encoding="utf-8")
+            done = self.self_test("-c", VERSION_FROM, str(good))
+            self.assertEqual((done.returncode, done.stdout, errors(done.stderr)), (0, "", ""))
+            for name, text in ("missing", None), ("no version", '[project]\nname = "mtg-sim"\n'), ("not TOML", "[project"):
+                with self.subTest(name):
+                    path = Path(folder) / f"{name}.toml"
+                    if text is not None:
+                        path.write_text(text, encoding="utf-8")
+                    done = self.self_test("-c", VERSION_FROM, str(path))
+                    self.assertEqual(done.returncode, 1)
+                    self.assertIn(f"The app's version couldn't be read from {path}.", done.stderr)
 
 
 if __name__ == "__main__":
