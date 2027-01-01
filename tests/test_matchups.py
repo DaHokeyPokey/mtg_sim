@@ -16,7 +16,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import sealed_sim  # noqa: E402
-from desktop import matchups  # noqa: E402
+from desktop import keystore, matchups  # noqa: E402
 from sealed_sim import SimError  # noqa: E402
 
 NOW = datetime(2026, 12, 19, 15, 0)
@@ -50,6 +50,14 @@ def decided(wins, losses, play=None, draw=None):
         if score:
             stats[side + "_wins"], stats[side + "_games"] = score
     return stats
+
+
+def setUpModule():
+    # No test may use the system's key store: a test that needs one fakes it.
+    for call in "read", "write", "delete":
+        refuse = mock.patch.object(keystore.store, call, side_effect=AssertionError("tests must fake the key store"))
+        refuse.start()
+        unittest.addModuleCleanup(refuse.stop)
 
 
 class MatchupsTest(unittest.TestCase):

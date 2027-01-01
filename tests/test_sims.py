@@ -17,9 +17,14 @@ import sealed_sim  # noqa: E402
 from desktop import chats, matchups, sims  # noqa: E402
 from desktop.sims import Test  # noqa: E402
 from sealed_sim import SimError  # noqa: E402
-from test_matchups import MatchupsTest, decided, make_link  # noqa: E402
+from test_matchups import MatchupsTest, decided, make_link, setUpModule as refuse_key_store  # noqa: E402
 from test_sealed_sim import (draw, fake_forge, first_deck, forge_games, game_results, runs_until_killed,  # noqa: E402
-                             setUpModule, tearDownModule, win)  # noqa: F401
+                             setUpModule as refuse_network_and_forge, tearDownModule, win)  # noqa: F401
+
+
+def setUpModule():
+    refuse_network_and_forge()
+    refuse_key_store()
 
 
 def stats(play=(12, 20), on_draw=(8, 20), **more):

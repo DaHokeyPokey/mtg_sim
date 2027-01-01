@@ -11,7 +11,7 @@ from PySide6.QtCore import QSettings, QTimer
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import QApplication
 
-from desktop import look, updates
+from desktop import keystore, look, updates
 from desktop.window import MainWindow
 
 if __name__ == "__main__":
@@ -33,6 +33,7 @@ if __name__ == "__main__":
             window.show()
             QTimer.singleShot(1000, window.close)
             sys.exit(app.exec())
+    keystore.load()  # not in the self-test, which never reads the user's key
     window = MainWindow(lambda: QSettings("mtg_sim", "mtg_sim"))
     window.show()
     sys.exit(app.exec())

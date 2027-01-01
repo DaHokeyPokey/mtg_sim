@@ -665,8 +665,10 @@ def finish_decks(result, out_dir):
     print(f"Read {out_dir / 'decks.md'} to review them before simulating.")
 
 
-def build_decks(mine, opp, out_dir, model=DEFAULT_MODEL, notes="", progress=no_progress, stop_on_unknown=False):
+def build_decks(mine, opp, out_dir, model=DEFAULT_MODEL, notes="", progress=no_progress, stop_on_unknown=False,
+                api_key=None):
     """Have Claude build the decks for two pool files and write them to out_dir. For build and the desktop app.
+    api_key is the key for Claude; without it, ANTHROPIC_API_KEY's.
 
     progress(step, counts) is called at each step: "pools" once both are read (counts is then how many cards each
     file lists, else None), "cards" once the card text is there, "building" before each request to Claude, and
@@ -678,7 +680,7 @@ def build_decks(mine, opp, out_dir, model=DEFAULT_MODEL, notes="", progress=no_p
     out_dir = Path(out_dir)
     my_pool, opp_pool = prepare_pools(mine, opp, out_dir, progress, stop_on_unknown)
     prompt = build_user_prompt(my_pool, opp_pool, notes)
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
+    api_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
         raise SimError("Set the ANTHROPIC_API_KEY environment variable, or use --manual.")
     messages = [{"role": "user", "content": prompt}]
