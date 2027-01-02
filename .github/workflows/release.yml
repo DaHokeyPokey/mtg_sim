@@ -9,7 +9,8 @@ on:
 permissions: {}
 
 # No limit on runs at once: a run waiting for another could be dropped, with its merge's release. Runs don't clash: each
-# makes its own tag with a call that fails if the tag is there, and a clean-up deletes only what's still as it listed it.
+# makes its own tag with a call that fails if the tag is there, and a clean-up deletes a nightly's tag only while it's at
+# the commit the nightly was built from, as recorded on its release.
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -151,7 +152,8 @@ jobs:
           for id in $(< found); do # an earlier try's, never public: a new draft replaces it, whatever files it has
             gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$id" > /dev/null
           done
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft "${nightly[@]}" --generate-notes --title "$TAG" "installer/mtg-sim-${TAG#v}-setup.exe" "deb/mtg-sim_${TAG#v}_amd64.deb" SHA256SUMS
+          # its target records the build commit on the release, for the clean-up to check the tag against
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --target "$GITHUB_SHA" --draft "${nightly[@]}" --generate-notes --title "$TAG" "installer/mtg-sim-${TAG#v}-setup.exe" "deb/mtg-sim_${TAG#v}_amd64.deb" SHA256SUMS
           drafts ready
           id=$(< found)
           if ! at=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha') || [ "$at" != "commit $GITHUB_SHA" ]; then
@@ -247,6 +249,9 @@ jobs:
           # shortcut: only the newest 100 releases are read; page through them if releases and nightlies ever pass 100
           python3 - <<'EOF' > old-nightlies
           import json, re
+          def built_from(release):  # the commit its release records, where its tag must still be: never the tag's own
+              target = release["target_commitish"]
+              return target if isinstance(target, str) and re.fullmatch(r"[0-9a-f]{40}", target) else "unknown"
           with open("releases.json", encoding="utf-8") as file:
               releases = json.load(file)
           nightlies = sorted(((tuple(map(int, release["tag_name"][1:].split("."))), release) for release in releases
@@ -255,16 +260,23 @@ jobs:
           kept = [version for version, release in nightlies if not release["draft"]][-10:]  # the newest 10 published
           for version, release in nightlies:  # older ones, oldest first, drafts too: a clean-up that failed after
               if len(kept) == 10 and version < kept[0]:  # deleting a tag may leave its release as a draft
-                  print(release["id"], release["tag_name"], "draft" if release["draft"] else "published")
+                  print(release["id"], release["tag_name"], "draft" if release["draft"] else "published", built_from(release))
           EOF
           : > listed
-          while read -r id tag kind <&3; do # each tag's commit as listed: a tag is deleted only while it's still there
-            look "git/ref/tags/$tag" tag
-            if [ "$kind" = published ] || [ "$(< found)" = gone ]; then # a draft with its tag is a publish not finished
-              echo "$id $tag $(< found)" >> listed
+          while read -r id tag kind at <&3; do
+            if [ "$kind" = draft ]; then # a draft with its tag is a publish not finished: left alone
+              look "git/ref/tags/$tag" tag
+              if [ "$(< found)" != gone ]; then
+                continue
+              fi
             fi
+            echo "$id $tag $at" >> listed
           done 3< old-nightlies
           while read -r id tag at <&3; do # from its own descriptor: no command in the loop can read the list
+            if [ "$at" = unknown ]; then
+              echo "::error::The nightly $tag doesn't record the commit it was built from, so it isn't deleted."
+              exit 1
+            fi
             look "releases/$id" release "$id"
             release=$(< found)
             if [ "$release" = gone ]; then # and its tag stays: never deleted without its release
@@ -278,8 +290,8 @@ jobs:
                 echo "::error::The nightly $tag was made a draft with its tag still there, so it isn't deleted."
                 exit 1
               fi
-              if [ "$(< found)" != "$at" ]; then
-                echo "::error::The tag $tag has moved since its nightly was listed, so it isn't deleted."
+              if [ "$(< found)" != "commit $at" ]; then
+                echo "::error::The tag $tag isn't at the commit its nightly was built from, so it isn't deleted."
                 exit 1
               fi
               gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" > /dev/null || look "git/ref/tags/$tag" deleted
