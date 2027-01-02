@@ -24,7 +24,7 @@ except ModuleNotFoundError as exc:
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import sealed_sim  # noqa: E402
-from desktop import keystore, window as desktop_window  # noqa: E402
+from desktop import keystore, look, window as desktop_window  # noqa: E402
 
 FAKE_KEY = "sk-ant-fake-key-for-tests"
 OK, CANCEL = QDialogButtonBox.StandardButton.Ok, QDialogButtonBox.StandardButton.Cancel
@@ -107,6 +107,27 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(self.fields(dialog), ["", "", sealed_sim.DEFAULT_MODEL])
         self.assertEqual([dialog.model.itemText(i) for i in range(dialog.model.count())],
                          [sealed_sim.DEFAULT_MODEL, "claude-sonnet-5-5"])
+        self.assertFalse(dialog.nightly.isChecked())
+
+    def test_get_nightly_builds_is_a_check_box_that_is_off_until_ticked_and_saved_with_ok(self):
+        dialog = self.open_dialog()
+        self.assertIsInstance(dialog.nightly, look.CheckBox)  # the app's own, which draws its check mark
+        self.assertEqual(dialog.nightly.text(), "Get &nightly builds")
+        dialog.nightly.setChecked(True)
+        self.press(dialog, CANCEL)
+        self.assertEqual(self.saved().allKeys(), [])
+        dialog = self.open_dialog()
+        self.assertFalse(dialog.nightly.isChecked())
+        dialog.nightly.setChecked(True)
+        self.press(dialog, OK)
+        self.assertIs(self.saved().value("nightly", False, bool), True)
+        self.assertEqual(self.on_disk()["nightly"], "true")  # a bool, as QSettings writes one
+        self.open_window()
+        dialog = self.open_dialog()
+        self.assertTrue(dialog.nightly.isChecked())
+        dialog.nightly.setChecked(False)
+        self.press(dialog, OK)
+        self.assertIs(self.saved().value("nightly", True, bool), False)
 
     def test_settings_is_in_the_file_menu(self):
         menus = [m.title() for m in self.window.findChildren(QMenu) if self.window.settings_action in m.actions()]
@@ -124,7 +145,7 @@ class DesktopTest(unittest.TestCase):
         self.fill(dialog, *new)
         self.press(dialog, OK)
         self.assertEqual(self.in_use(), new)
-        self.assertEqual(self.on_disk(), dict(zip(("forge_jar", "matchup_folder", "model"), new)))
+        self.assertEqual(self.on_disk(), {**dict(zip(("forge_jar", "matchup_folder", "model"), new)), "nightly": "false"})
         self.open_window()
         self.assertEqual(self.fields(self.open_dialog()), new)
 
@@ -214,7 +235,7 @@ class DesktopTest(unittest.TestCase):
         self.press(dialog, OK)
         self.assertEqual(self.in_use(), ["C:/new.jar", "C:/new", "claude-sonnet-5-5"])
         self.assertEqual(self.on_disk(), {"forge_jar": "C:/new.jar", "matchup_folder": "C:/new",
-                                          "model": "claude-sonnet-5-5"})
+                                          "model": "claude-sonnet-5-5", "nightly": "false"})
 
     def test_blank_model_falls_back_to_the_default(self):
         self.saved().setValue("model", "claude-sonnet-5-5")
@@ -261,7 +282,7 @@ class DesktopTest(unittest.TestCase):
             self.assert_not_shown(FAKE_KEY)
             self.press(dialog, OK)
         self.assertNotIn(FAKE_KEY, self.ini.read_text(encoding="utf-8"))
-        self.assertEqual(sorted(self.saved().allKeys()), ["forge_jar", "matchup_folder", "model"])
+        self.assertEqual(sorted(self.saved().allKeys()), ["forge_jar", "matchup_folder", "model", "nightly"])
 
     def test_a_missing_api_key_is_reported(self):
         with mock.patch.dict(os.environ):

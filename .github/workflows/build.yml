@@ -9,7 +9,12 @@ on:
       - "uv.lock"
       - ".github/workflows/build.yml"
   workflow_dispatch:
-  workflow_call: # release.yml builds the installer and the .deb for the tag with this workflow
+  workflow_call: # release.yml builds the installer and the .deb for each release with this workflow
+    inputs:
+      version:
+        description: "The version to build, X.Y.Z or a nightly's X.Y.Z.N, in place of the one in pyproject.toml"
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -52,6 +57,29 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Install PySide6 and PyInstaller from uv.lock
         run: uv sync --locked --group build
+      - name: The version release.yml asks for, in this run's pyproject.toml only
+        if: inputs.version
+        env:
+          VERSION: ${{ inputs.version }}
+        # After the install from uv.lock, which refuses a pyproject.toml that uv.lock doesn't match, and before the app,
+        # iscc and the .deb take the version from pyproject.toml. Never committed.
+        run: |
+          python - <<'EOF'
+          import os, re, sys, tomllib
+          version = os.environ["VERSION"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?", version):
+              print(f"::error::The version to build, {version!r}, isn't X.Y.Z or X.Y.Z.N.")
+              sys.exit(1)
+          with open("pyproject.toml", encoding="utf-8", newline="") as f:
+              text = f.read()
+          text, found = re.subn(r'(?m)^version = "[^"\r\n]*"', f'version = "{version}"', text)
+          if found != 1 or tomllib.loads(text.replace("\r\n", "\n")).get("project", {}).get("version") != version:
+              print(f"::error::pyproject.toml doesn't have exactly one version line, in [project], to put {version} in.")
+              sys.exit(1)
+          with open("pyproject.toml", "w", encoding="utf-8", newline="") as f:
+              f.write(text)
+          print(f"Building version {version}.")
+          EOF
       - name: Build the app folder
         run: uv run --no-sync pyinstaller --noconfirm packaging/mtg_sim.spec
       - name: The fonts and their licenses are in it

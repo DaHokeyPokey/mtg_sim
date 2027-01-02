@@ -24,11 +24,13 @@ from pathlib import Path
 import sealed_sim
 from sealed_sim import SimError
 
-LATEST = "https://api.github.com/repos/DaHokeyPokey/mtg_sim/releases/latest"
+LATEST = "https://api.github.com/repos/DaHokeyPokey/mtg_sim/releases/latest"  # never a pre-release, so never a nightly
+# For Get nightly builds: the newest releases, pre-releases included. release.yml keeps only the newest 10 nightlies.
+RELEASES = "https://api.github.com/repos/DaHokeyPokey/mtg_sim/releases?per_page=30"
 # The repo root, or the top of the built app: packaging/mtg_sim.spec puts pyproject.toml there, next to desktop/.
 PYPROJECT = Path(__file__).parent.parent / "pyproject.toml"
 TIMEOUT = 30  # seconds to connect, and for each read of an answer or a download
-TAG = re.compile(r"v([0-9]+)\.([0-9]+)\.([0-9]+)")
+TAG = re.compile(r"v([0-9]+(?:\.[0-9]+){2,3})")  # vX.Y.Z, or a nightly's vX.Y.Z.N; the version is the group
 SUMS = "SHA256SUMS"
 SUM_LINE = re.compile(r"([0-9a-f]{64}) [ *](.+)")  # sha256sum's format: the hash, then a space and " " or "*"
 STRANGE = "GitHub's answer wasn't what the app expected, so it can't tell whether there's a newer version."
@@ -47,13 +49,32 @@ class Release:
 
 
 def app_version():
-    """The app's version from pyproject.toml. Raises SimError when it isn't three numbers, X.Y.Z."""
+    """The app's version from pyproject.toml. Raises SimError when it isn't X.Y.Z, or a nightly build's X.Y.Z.N."""
     with open(PYPROJECT, "rb") as file:
         version = tomllib.load(file)["project"]["version"]
     if not (isinstance(version, str) and TAG.fullmatch(f"v{version}")):
-        raise SimError(f"The app's version in {PYPROJECT} is {version!r}, not three numbers (X.Y.Z), so the app can't "
-                       "compare it with GitHub's releases.")
+        raise SimError(f"The app's version in {PYPROJECT} is {version!r}, not three or four numbers (X.Y.Z or "
+                       "X.Y.Z.N), so the app can't compare it with GitHub's releases.")
     return version
+
+
+def numbers(version):
+    """A version as numbers to compare: X.Y.Z < X.Y.Z.N < the next X.Y.Z, as in dpkg and Inno Setup."""
+    return tuple(map(int, version.split(".")))
+
+
+def newest(releases):
+    """The release with the newest version in GitHub's list, pre-releases included, or None. Drafts and releases not
+    named like a version are skipped."""
+    if not isinstance(releases, list):
+        raise TypeError("not a list of releases")
+    found = []
+    for release in releases:
+        tag, draft = release["tag_name"], release["draft"]
+        match = TAG.fullmatch(tag) if isinstance(tag, str) else None
+        if match and not draft:
+            found.append((numbers(match[1]), release))
+    return max(found, key=lambda pair: pair[0], default=(None, None))[1]
 
 
 def asset_name(version):
@@ -96,21 +117,24 @@ class HttpsRedirects(urllib.request.HTTPRedirectHandler):
 OPENER = urllib.request.build_opener(HttpsRedirects)  # in place of urlopen's, which follows a redirect to http too
 
 
-def check():
-    """Ask GitHub for the latest release. Returns the app's version and the release, or None for the release when it
-    isn't newer than the app. Raises SimError when the check fails."""
+def check(nightly=False):
+    """Ask GitHub for the latest release, or with nightly (Get nightly builds) for the newest of its recent releases,
+    nightly pre-releases included. Returns the app's version and the release, or None for the release when it isn't
+    newer than the app. Raises SimError when the check fails."""
     current = app_version()
     try:
-        answer = json.loads(b"".join(chunks(LATEST)))
+        answer = json.loads(b"".join(chunks(RELEASES if nightly else LATEST)))
     except ValueError:  # not JSON, or not UTF-8
         raise SimError(STRANGE) from None
     try:
+        if nightly and not (answer := newest(answer)):
+            return current, None
         tag = answer["tag_name"]
         match = TAG.fullmatch(tag) if isinstance(tag, str) else None
         if not match:
-            raise SimError("GitHub's latest release isn't named like a version (vX.Y.Z), so the app can't compare it "
-                           "with its own.")
-        if tuple(map(int, match.groups())) <= tuple(map(int, current.split("."))):
+            raise SimError("GitHub's latest release isn't named like a version (vX.Y.Z or vX.Y.Z.N), so the app can't "
+                           "compare it with its own.")
+        if numbers(match[1]) <= numbers(current):
             return current, None
         notes, urls = answer["html_url"], {asset["name"]: asset["browser_download_url"] for asset in answer["assets"]}
     except (KeyError, TypeError):  # not the shape GitHub's answers have

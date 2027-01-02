@@ -4,16 +4,28 @@ release them, and the README.
 These read the checked-in files. build.yml's run on a pull request is what builds, installs and starts them."""
 import contextlib
 import io
+import json
+import os
 import re
+import shutil
+import subprocess
+import sys
+import tempfile
 import textwrap
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_ID = "{{683C6BA2-B52E-41DA-A740-0482848989B4}"  # never change it: a newer setup finds the installed app by it
 PIN = r"@[0-9a-f]{40} # v\d+\.\d+\.\d+"  # a commit with its version: any, so a Dependabot bump still passes
 PINNED = re.compile(rf"uses: [\w.-]+/[\w.-]+{PIN}$", re.M)
+# release.yml's release job: its steps after SHA256SUMS
+RESERVE = "Make the tag at this commit, unless an earlier try of this run made it"
+PUBLISH = "Publish the release, with the installer, the .deb and SHA256SUMS"
+LATEST = "Make the highest release the latest, whatever order runs end in"
+CLEAN_UP = "Keep the newest 10 nightlies, and delete the older ones with their tags"
 
 
 def assert_actions_pinned(test, workflow):
@@ -39,6 +51,50 @@ def jobs(workflow):
 
 def heading(markdown, title):
     return re.search(rf"^#+ {title}\n(.*?)(?=^##|\Z)", markdown, re.M | re.S)[1]
+
+
+def run_python(step, heredoc, files, env):
+    """Run the Python of a workflow step's heredoc (heredoc is its first line, the one that starts it) in a new folder
+    holding files ({name: text}), with env added to the environment. Returns its exit code, what it printed, and the
+    folder's files as they are then."""
+    code = textwrap.dedent(re.search(rf"{re.escape(heredoc)}\n(.*?\n) *EOF(?:\n|\Z)", step, re.S)[1])
+    printed = io.StringIO()
+    with tempfile.TemporaryDirectory() as folder:
+        for name, text in files.items():
+            with open(Path(folder) / name, "w", encoding="utf-8", newline="") as file:
+                file.write(text)
+        with contextlib.chdir(folder), contextlib.redirect_stdout(printed), mock.patch.dict(os.environ, env):
+            try:
+                exec(code, {})
+                ended = 0
+            except SystemExit as exit:
+                ended = exit.code
+        kept = {path.name: path.read_bytes().decode("utf-8") for path in Path(folder).iterdir()}  # line ends as written
+    return ended, printed.getvalue(), kept
+
+
+def step_of(job, name):
+    """A job's step by its name."""
+    [step] = [step for step in re.split(r"\n      - ", job) if step.startswith(f"name: {name}\n")]
+    return step
+
+
+def assert_in_order(test, text, *parts):
+    for part in parts:
+        test.assertIn(part, text)
+    at = [text.index(part) for part in parts]
+    test.assertEqual(at, sorted(at), parts)
+
+
+def github_release(id, tag, prerelease=True, draft=False, files=(), author="github-actions[bot]"):
+    """A release as GitHub's REST API gives it, with only the fields release.yml reads. Its target, the commit it was
+    built from, is sha(id)."""
+    return {"id": id, "tag_name": tag, "draft": draft, "prerelease": prerelease, "target_commitish": sha(id),
+            "author": {"login": author}, "assets": [{"name": name, "state": "uploaded"} for name in files]}
+
+
+def sha(n):
+    return f"{n:040x}"
 
 
 class InstallerScriptTest(unittest.TestCase):
@@ -90,6 +146,18 @@ class InstallerScriptTest(unittest.TestCase):
         self.assertIn("SuppressibleMsgBox(", code)  # /SUPPRESSMSGBOXES answers it, so a silent run ends with code 1
         self.assertEqual(code.count("Result := False;"), 2)
 
+    def test_a_nightlys_four_numbers_are_compared_whole(self):
+        # StrToVersion reads up to four numbers, a missing one as 0, and ComparePackedVersion compares all four: so
+        # 0.1.0 (0.1.0.0) < 0.1.0.7 < 0.1.1 (0.1.1.0), as the app and dpkg order them. The script has no parsing of its
+        # own that could drop the fourth.
+        code = "\n".join(section(self.script, "Code"))
+        self.assertEqual(re.findall(r"StrToVersion\(([^,]+),", code), ["'{#AppVersion}'", "Installed"])
+        self.assertEqual(re.findall(r"ComparePackedVersion\((.*?)\)", code), ["InstalledVersion, ThisVersion"])
+        self.assertEqual(re.findall(r"\b(Pos|Copy|StrToInt|PackVersionComponents|Delete)\(", code), [])
+        self.assertIn("AppVersion={#AppVersion}", self.setup)  # DisplayVersion, as the upgrade reads it, and no
+        self.assertNotIn("VersionInfoVersion", self.script)  # VersionInfoVersion: Inno takes AppVersion's four numbers
+
+
     def test_every_setup_refuses_when_the_app_is_registered_but_its_version_cannot_be_read(self):
         code = "\n".join(section(self.script, "Code"))
         no_key = code.find("if not RegKeyExists(HKCU, Key) then\n    Exit;")  # nothing registered: a fresh install
@@ -100,6 +168,13 @@ class InstallerScriptTest(unittest.TestCase):
         self.assertLess(no_key, unreadable)
         self.assertLess(unreadable, message)
         self.assertLess(message, code.find("else if ComparePackedVersion"))  # refused before versions are compared
+
+
+class SpecTest(unittest.TestCase):
+    def test_the_exes_version_has_four_numbers_for_a_release_and_for_a_nightly(self):
+        [numbers] = re.findall(r"^    numbers = (.*?)  #", read("packaging/mtg_sim.spec"), re.M)
+        for version, expected in ("0.1.0", (0, 1, 0, 0)), ("0.1.0.7", (0, 1, 0, 7)):
+            self.assertEqual(eval(numbers, {"VERSION": version}), expected, version)
 
 
 class DebPackageTest(unittest.TestCase):
@@ -157,6 +232,56 @@ class BuildWorkflowTest(unittest.TestCase):
         self.assertRegex(self.workflow, r"\non:\n(  .*\n|\n)*  workflow_call:( #.*)?\n")
         self.assertIn("\npermissions:\n  contents: read\n", self.workflow)
         self.assertNotIn(": write", self.workflow)
+
+    def test_release_yml_names_the_version_to_build(self):
+        self.assertRegex(self.workflow, r"\n  workflow_call:( #.*)?\n    inputs:\n      version:\n"
+                                        r"        description: .*\n        type: string\n        required: true\n")
+        step = self.step("The version release.yml asks for, in this run's pyproject.toml only")
+        self.assertIn("if: inputs.version\n", step)  # a pull request's run or one by hand builds pyproject.toml's
+        self.assertIn("env:\n          VERSION: ${{ inputs.version }}\n", step)  # never in the script itself
+        # after uv sync --locked, which would refuse a pyproject.toml that uv.lock doesn't match, and before
+        # PyInstaller puts pyproject.toml in the app, and the version for iscc and the .deb is read from it
+        order = [self.steps.index(self.step(name)) for name in (
+            "Install PySide6 and PyInstaller from uv.lock", "The version release.yml asks for, in this run's pyproject.toml only",
+            "Build the app folder", "The version in pyproject.toml")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("uv run --no-sync pyinstaller", self.step("Build the app folder"))
+        self.assertEqual(self.workflow.count("uv sync"), 1)
+        self.assertNotRegex(self.workflow, r"\bgit (add|commit|push)\b")  # the version is never committed
+
+    def write_version(self, version, pyproject):
+        step = self.step("The version release.yml asks for, in this run's pyproject.toml only")
+        return run_python(step, "python - <<'EOF'", {"pyproject.toml": pyproject}, {"VERSION": version})
+
+    def test_the_version_from_release_yml_replaces_the_one_in_pyproject_toml_and_nothing_else(self):
+        pyproject = read("pyproject.toml")
+        for version in "0.1.0.7", "0.2.0":
+            for line_end in "\n", "\r\n":  # as checked out on Ubuntu, and maybe on Windows
+                with self.subTest(version, line_end=repr(line_end)):
+                    before = pyproject.replace("\n", line_end)
+                    ended, printed, kept = self.write_version(version, before)
+                    self.assertEqual(ended, 0, printed)
+                    self.assertEqual(tomllib.loads(kept["pyproject.toml"].replace("\r\n", "\n"))["project"]["version"],
+                                     version)
+                    self.assertEqual(kept["pyproject.toml"],
+                                     re.sub(r'(?m)^version = "[^"\r\n]*"', f'version = "{version}"', before))
+
+    def test_a_version_from_release_yml_that_is_not_X_Y_Z_or_X_Y_Z_N_fails_the_build(self):
+        pyproject = read("pyproject.toml")
+        for version in "0.1", "0.1.0.7.1", "0.1.0\n", " 0.1.0", "0.1.0-beta", '0.1.0"\nname = "x', "v0.1.0", "0.1.٧.0", "":
+            with self.subTest(version=version):
+                ended, printed, kept = self.write_version(version, pyproject)
+                self.assertEqual(ended, 1)
+                self.assertTrue(printed.startswith("::error::"), printed)
+                self.assertEqual(kept["pyproject.toml"], pyproject)
+
+    def test_a_pyproject_toml_without_exactly_one_version_line_fails_the_build(self):
+        for pyproject in '[project]\nname = "mtg-sim"\n', '[project]\nversion = "0.1.0"\n[tool.x]\nversion = "1.0.0"\n':
+            with self.subTest(pyproject=pyproject):
+                ended, printed, kept = self.write_version("0.1.0.7", pyproject)
+                self.assertEqual(ended, 1)
+                self.assertTrue(printed.startswith("::error::"), printed)
+                self.assertEqual(kept["pyproject.toml"], pyproject)
 
     def test_every_action_is_pinned(self):
         assert_actions_pinned(self, self.workflow)
@@ -327,24 +452,105 @@ class BuildWorkflowTest(unittest.TestCase):
 
 
 class ReleaseWorkflowTest(unittest.TestCase):
+    """release.yml: each push to nightly makes a nightly pre-release vX.Y.Z.N, and each push to main the release
+    vX.Y.Z from pyproject.toml."""
+
     @classmethod
     def setUpClass(cls):
         cls.workflow = read(".github/workflows/release.yml")
         cls.jobs = jobs(cls.workflow)
 
-    def test_the_installer_and_the_deb_are_built_from_the_tag_after_the_tag_check_then_attached(self):
+    def step(self, job, name):
+        return step_of(self.jobs[job], name)
+
+    def test_it_runs_on_each_push_to_nightly_and_main_and_never_for_a_tag(self):
+        self.assertIn("\non:\n  push:\n    branches: [main, nightly]\n\n", self.workflow)
+        self.assertNotRegex(self.workflow.split("\njobs:\n", 1)[0], r"tags|workflow_dispatch|pull_request")
+
+    def test_every_push_gets_its_own_run(self):
+        # A limit on runs at once would drop a waiting run, and with it a merge's release. Side by side, runs are safe:
+        # each reserves its own tag, and a clean-up deletes a nightly's tag only while it's at the nightly's commit.
+        self.assertNotIn("concurrency", self.workflow)
+
+    def test_the_version_is_checked_then_built_and_install_checked_then_released(self):
         self.assertEqual(list(self.jobs), ["check", "build", "release"])
-        self.assertIn("Check the tag matches the version in pyproject.toml", self.jobs["check"])
-        self.assertIn("needs: check\n", self.jobs["build"])
-        self.assertIn("uses: ./.github/workflows/build.yml\n", self.jobs["build"])
+        check = self.jobs["check"]
+        self.assertIn("outputs:\n      version: ${{ steps.version.outputs.version }}\n", check)
+        self.assertIn("id: version\n", self.step("check", "The version to release"))
+        build = self.jobs["build"]
+        self.assertIn("needs: check\n", build)
+        self.assertIn("uses: ./.github/workflows/build.yml\n", build)  # which installs and starts them first
+        self.assertIn("with:\n      version: ${{ needs.check.outputs.version }}\n", build)
         release = self.jobs["release"]
-        self.assertIn("needs: build\n", release)
+        self.assertIn("needs: [check, build]\n", release)
+        self.assertIn("env:\n      TAG: v${{ needs.check.outputs.version }}\n", release)
         downloads = re.findall(rf"uses: actions/download-artifact({PIN})\n"
                                r"        with:\n          name: ([\w-]+)\n          path: ([\w-]+)\n", release)
         self.assertEqual([(name, path) for _, name, path in downloads], [("installer", "installer"), ("deb", "deb")])
         self.assertEqual(len({pin for pin, _, _ in downloads}), 1)  # both at one pin: Dependabot bumps them together
-        self.assertRegex(release, r'gh release create "\$TAG" .*"installer/mtg-sim-\$\{TAG#v\}-setup\.exe" '
-                                  r'"deb/mtg-sim_\$\{TAG#v\}_amd64\.deb" SHA256SUMS\n')
+
+    def version(self, branch, pyproject, run_number="7"):
+        """What the version step writes to GITHUB_OUTPUT on a push to branch: its exit code, what it printed, and the
+        output."""
+        step = self.step("check", "The version to release")
+        for name, value in ("BRANCH", "${{ github.ref_name }}"), ("RUN_NUMBER", "${{ github.run_number }}"):
+            self.assertIn(f"\n          {name}: {value}\n", step)
+        ended, printed, kept = run_python(step, "python3 - <<'EOF'", {"pyproject.toml": pyproject, "output": ""},
+                                          {"BRANCH": branch, "RUN_NUMBER": run_number, "GITHUB_OUTPUT": "output"})
+        return ended, printed, kept["output"].replace("\r\n", "\n")  # written in text mode: \r\n on Windows
+
+    def test_main_releases_pyproject_tomls_version_and_nightly_adds_the_run_number(self):
+        self.assertEqual(self.version("main", '[project]\nversion = "0.1.0"\n'), (0, "", "version=0.1.0\n"))
+        self.assertEqual(self.version("nightly", '[project]\nversion = "0.1.0"\n'), (0, "", "version=0.1.0.7\n"))
+        self.assertEqual(self.version("nightly", '[project]\nversion = "0.10.2"\n', "123"), (0, "", "version=0.10.2.123\n"))
+        with open(ROOT / "pyproject.toml", "rb") as file:
+            version = tomllib.load(file)["project"]["version"]
+        self.assertEqual(self.version("main", read("pyproject.toml"))[2], f"version={version}\n")
+
+    def test_a_pyproject_toml_version_that_is_not_X_Y_Z_fails_the_release(self):
+        for toml in '"0.1"', '"0.1.0.7"', '"0.1.0-beta"', '"v0.1.0"', '"0.1.0\\n"', '"0.1.٧"', "1":
+            for branch in "main", "nightly":
+                with self.subTest(toml, branch=branch):
+                    ended, printed, output = self.version(branch, f"[project]\nversion = {toml}\n")
+                    self.assertEqual((ended, output), (1, ""))
+                    self.assertTrue(printed.startswith("::error::The version in pyproject.toml, "), printed)
+                    self.assertIn(", isn't three numbers (X.Y.Z).", printed)
+                    self.assertEqual(printed.count("\n"), 1)  # one line: a version can't add a workflow command
+
+    def test_a_version_that_is_already_released_fails_plainly_before_anything_is_built(self):
+        step = self.step("check", "Fail if this version is already released")
+        self.assertIn("env:\n          TAG: v${{ steps.version.outputs.version }}\n", step)
+        # git ls-remote ends with 2 when the tag isn't there: any other failure stops the release too. It asks GitHub
+        # by the repository's address, so the release job, which has no checkout, asks the same way.
+        assert_in_order(self, step,
+                        'git ls-remote --exit-code --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/$TAG" '
+                        '|| code=$?',
+                        'if [ "$code" = 0 ]; then',
+                        'echo "::error::$TAG is already released; bump the version in pyproject.toml"\n            exit 1\n',
+                        'if [ "$code" != 2 ]; then',
+                        'echo "::error::Couldn\'t ask GitHub whether $TAG is already released (git ls-remote ended with '
+                        'code $code)."\n            exit 1\n')
+        steps = re.split(r"\n      - ", self.jobs["check"])
+        self.assertLess(steps.index(self.step("check", "The version to release")), steps.index(step))
+
+    def test_the_release_job_makes_its_tag_then_publishes_then_sets_the_latest_or_cleans_up(self):
+        # ReleaseStepsInBashTest runs these steps; here, their order in the job
+        names = ["Make SHA256SUMS of the installer and the .deb, for the app's Check for updates", RESERVE, PUBLISH, LATEST,
+                 CLEAN_UP]
+        steps = re.split(r"\n      - ", self.jobs["release"])
+        self.assertEqual([steps.index(self.step("release", name)) for name in names],
+                         list(range(len(steps) - len(names), len(steps))))
+        self.assertEqual(self.workflow.count("git ls-remote --exit-code"), 1)  # the check job's, before anything is built
+
+    def test_only_mains_own_step_makes_a_release_the_latest(self):
+        # each release is published not as the latest, then main's step makes the highest one the latest: a run that
+        # ends after a newer one's, or a re-run, can't make an older release the latest
+        step = self.step("release", LATEST)
+        self.assertTrue(step.startswith(f"name: {LATEST}\n        if: github.ref_name == 'main'\n"), step)
+        self.assertIn('gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$(< found)" -f make_latest=true', step)
+        self.assertEqual(self.workflow.count("make_latest=true"), 1)
+        self.assertEqual(self.workflow.count("make_latest"), 2)  # and the publish's make_latest=false
+        self.assertNotIn("--latest", self.workflow)  # the check job's, before anything is built
 
     def test_the_release_attaches_sha256sums_of_the_installer_and_the_deb_it_attaches(self):
         # sha256sum run in each file's folder, so each line has the bare name of the file as attached
@@ -355,15 +561,587 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertLess(added, release.index("gh release create"))
         self.assertEqual(re.findall(r">+ *SHA256SUMS", release), ["> SHA256SUMS", ">> SHA256SUMS"])  # nothing else writes it
 
-    def test_only_the_job_that_uploads_can_write(self):
+    def test_the_tag_is_made_by_a_call_that_fails_if_it_is_there_and_the_release_goes_on_that_tag(self):
+        reserve, publish = self.step("release", RESERVE), self.step("release", PUBLISH)
+        self.assertIn('gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$TAG" '
+                      '-f "sha=$GITHUB_SHA"', reserve)
+        # --target records the build commit on the release, where the clean-up reads it; publishing never checks it
+        assert_in_order(self, publish, "--prerelease", 'gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag '
+                                       '--target "$GITHUB_SHA" --draft "${nightly[@]}" --generate-notes --title "$TAG" '
+                                       '"installer/mtg-sim-${TAG#v}-setup.exe" "deb/mtg-sim_${TAG#v}_amd64.deb" SHA256SUMS\n',
+                        'gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false '
+                        '-f make_latest=false')
+        self.assertEqual(self.workflow.count("gh release create"), 1)
+        self.assertEqual(self.workflow.count("--target"), 1)
+        self.assertNotIn("target_commitish", publish)  # it would only apply to a tag gh made itself
+
+    def old_nightlies(self, *releases):
+        """The releases the clean-up picks to delete, as (ID, tag), given GitHub's list of releases."""
+        ended, printed, _ = run_python(self.step("release", CLEAN_UP), "python3 - <<'EOF' > old-nightlies",
+                                       {"releases.json": json.dumps(releases)}, {})
+        self.assertEqual(ended, 0)
+        return [tuple(line.split(" ")) for line in printed.splitlines()]
+
+    def test_only_the_newest_10_nightlies_by_version_are_kept(self):
+        # as numbers: v0.1.0.10 is newer than v0.1.0.9, and every 0.1.1.N newer than every 0.1.0.N
+        tags = [*(f"v0.1.0.{n}" for n in range(2, 12)), "v0.1.1.12", "v0.1.1.13"]
+        listed = [github_release(900 - n, tag) for n, tag in enumerate(tags)]  # the IDs don't follow the versions
+        oldest = [("900", "v0.1.0.2", "published", sha(900)), ("899", "v0.1.0.3", "published", sha(899))]
+        self.assertEqual(self.old_nightlies(*listed[::-1]), oldest)
+        self.assertEqual(self.old_nightlies(*listed), oldest)  # whatever the list's order
+        self.assertEqual(self.old_nightlies(*listed[:10]), [])
+        self.assertEqual(self.old_nightlies(), [])
+        # Drafts: an older one is picked, in case its tag was deleted by a clean-up that then failed (the clean-up
+        # leaves it if its tag is there), and none counts as one of the 10
+        underway, left = github_release(1, "v0.1.1.14", draft=True), github_release(2, "v0.1.0.1", draft=True)
+        self.assertEqual(self.old_nightlies(underway, left, *listed), [("2", "v0.1.0.1", "draft", sha(2)), *oldest])
+        self.assertEqual(self.old_nightlies(underway, left, *listed[:10]), [("2", "v0.1.0.1", "draft", sha(2))])
+        self.assertEqual(self.old_nightlies(underway, left, *listed[:9]), [])
+
+    def test_a_nightlys_commit_is_the_one_its_release_records_as_a_full_sha(self):
+        # never its tag's: a tag moved between two runs of the clean-up would then look as listed
+        nightlies = [github_release(100 + n, f"v0.1.0.{n}") for n in range(1, 12)]
+        for target in "nightly", "ABCDEF" + "0" * 34, sha(101)[:-1], sha(101) + "0", f"{sha(101)}\n", "", None:
+            with self.subTest(target=target):
+                oldest = {**nightlies[0], "target_commitish": target}
+                self.assertEqual(self.old_nightlies(oldest, *nightlies[1:]), [("101", "v0.1.0.1", "published", "unknown")])
+
+    def test_the_clean_up_never_picks_a_release_or_a_pre_release_not_named_like_a_nightly_or_not_made_by_the_workflow(self):
+        kept = [github_release(1, "v0.0.1", prerelease=False), github_release(2, "v0.0.1.1", prerelease=False),
+                github_release(3, "v0.0.2"), github_release(4, "v0.0.2.1.1"), github_release(5, "nightly"),
+                github_release(6, "v0.0.٣.1"), github_release(7, "0.0.3.1"), github_release(8, "v0.0.0.1", author="someone"),
+                github_release(9, "v0.0.0.2", draft=True, author="someone")]
+        nightlies = [github_release(100 + n, f"v0.1.0.{n}") for n in range(1, 12)]
+        self.assertEqual(self.old_nightlies(*kept, *nightlies), [("101", "v0.1.0.1", "published", sha(101))])
+
+    def test_the_clean_up_is_the_release_jobs_last_step_only_for_nightly_and_deletes_by_id(self):
+        # ReleaseStepsInBashTest runs it; here, that it runs only after the nightly is published
+        step = self.step("release", CLEAN_UP)
+        self.assertTrue(self.jobs["release"].endswith(step), step)
+        self.assertTrue(step.startswith(f"name: {CLEAN_UP}\n        if: github.ref_name == 'nightly'\n"), step)
+        assert_in_order(self, step, 'gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json\n',
+                        "python3 - <<'EOF' > old-nightlies\n",
+                        "done 3< old-nightlies")
+        self.assertNotIn("gh release delete", self.workflow)  # by tag name: it could delete what replaced the nightly
+        self.assertNotIn("nightlies", self.step("release", PUBLISH))
+
+    def test_no_answer_from_gh_is_piped_where_its_failure_would_be_lost(self):
+        # A failed look-up ends its step: its answer is assigned or kept in a file, never piped into another command,
+        # where bash would read the failure as an answer.
+        self.assertNotRegex(self.jobs["release"], r"\bgh [^\n]*(?<!\|)\|(?!\|)")  # || is fine: it reads the failure
+
+    def test_only_the_release_job_can_write(self):
         self.assertIn("\npermissions: {}\n", self.workflow)
         self.assertEqual(self.workflow.count("contents: write"), 1)
-        self.assertIn("permissions:\n      contents: write", self.jobs["release"])
+        self.assertEqual(self.workflow.count("permissions:"), 4)  # the top, and each job's own
+        self.assertIn("\n    permissions:\n      contents: write\n", self.jobs["release"])
+        self.assertIn("\n    env:\n      TAG: v${{ needs.check.outputs.version }}\n      GH_TOKEN: ${{ github.token }}\n",
+                      self.jobs["release"])
         for name in "check", "build":
             self.assertIn("permissions:\n      contents: read\n", self.jobs[name], name)
+        self.assertEqual(self.workflow.count("GH_TOKEN"), 1)
+
+    def test_no_value_is_put_into_a_script_by_an_expression(self):
+        for line in self.workflow.splitlines():
+            if "${{" in line:  # only in env:, with:, outputs: and if:
+                self.assertRegex(line, r"^\s+(- )?[\w-]+: .*\$\{\{|^\s+if: ", line)
 
     def test_every_action_is_pinned(self):
         assert_actions_pinned(self, self.workflow)
+
+
+# A stand-in for gh or git in ReleaseStepsInBashTest: it logs its call, then gives the answer the test set for it.
+STANDIN = '''\
+import json, os, sys
+call = sys.argv[1:]  # the program's name, then its arguments
+with open(os.environ["STANDIN_LOG"], "a", encoding="utf-8") as log:
+    print(json.dumps(call), file=log)
+with open(os.environ["STANDIN_ANSWERS"], encoding="utf-8") as file:
+    answers = json.load(file)
+for at, (asked, ended, printed) in enumerate(answers):
+    if asked == call:
+        del answers[at]  # each answer is given once: the same call asked again gets the next one
+        with open(os.environ["STANDIN_ANSWERS"], "w", encoding="utf-8") as file:
+            json.dump(answers, file)
+        sys.stdout.buffer.write(printed.encode())
+        sys.exit(ended)
+print(f"stand-in: no answer for {call}", file=sys.stderr)
+sys.exit(97)
+'''
+# Run before each step: it stops there unless gh and git are the stand-ins.
+SEALED = """\
+standins=$(cd "$STANDINS" && pwd)
+if [ "$(command -v gh)" != "$standins/gh" ] || [ "$(command -v git)" != "$standins/git" ]; then
+  echo "gh is $(command -v gh) and git is $(command -v git), not the stand-ins in $standins"
+  exit 98
+fi
+"""
+MOVED = "::error::The tag {tag} isn't at the commit its nightly was built from, so it isn't deleted.\n"
+
+
+class ReleaseStepsInBashTest(unittest.TestCase):
+    """release.yml's release job: its steps after SHA256SUMS, run under bash as GitHub runs them, with stand-in gh and
+    git programs that log each call and answer it as GitHub would. Nothing here reaches the real gh, git or GitHub: the
+    steps' PATH has only the stand-ins and a python3, HOME and gh's config are empty folders, the token isn't one, and
+    each step starts only once gh and git are the stand-ins."""
+
+    REPO, SHA, OTHER = "example/mtg_sim", "a" * 40, "b" * 40
+
+    @classmethod
+    def setUpClass(cls):
+        cls.release = jobs(read(".github/workflows/release.yml"))["release"]
+        cls.shell = shutil.which("bash")
+        if not cls.shell:
+            raise unittest.SkipTest("there's no bash to run release.yml's steps with")
+        if os.name == "nt" and not all((Path(cls.shell).parent / name).exists() for name in ("msys-2.0.dll", "tr.exe")):
+            raise unittest.SkipTest(f"{cls.shell} isn't Git for Windows' usr\\bin\\bash, which takes a Windows PATH "
+                                    "and has tr beside it")
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(os.path.realpath(folder.name))
+        for name in "standins", "tools", "home", "gh-config", "work":
+            (self.root / name).mkdir()
+        self.write("standin.py", STANDIN)
+        python, standin = Path(sys.executable).as_posix(), (self.root / "standin.py").as_posix()
+        for name in "gh", "git":
+            self.write(f"standins/{name}", f'#!/bin/sh\nexec "{python}" "{standin}" {name} "$@"\n', program=True)
+        if os.name == "nt":  # Python on Windows ends its lines with \r\n, and the runner's doesn't
+            self.write("tools/python3", f'#!/bin/bash\nset -o pipefail\n"{python}" "$@" | /usr/bin/tr -d "\\r"\n',
+                       program=True)
+        else:
+            self.write("tools/python3", f'#!/bin/sh\nexec "{python}" "$@"\n', program=True)
+        ended, printed = self.run_bash('command -v gh git python3\ncd "$STANDINS" && pwd\n', "nightly", "v0.2.0.7")
+        self.assertEqual(ended, 0, printed)
+        gh, git, python3, standins = printed.splitlines()
+        self.assertEqual((gh, git), (f"{standins}/gh", f"{standins}/git"))  # or nothing here runs
+        self.assertTrue(python3.endswith("/tools/python3"), python3)
+
+    def write(self, name, text, program=False):
+        path = self.root / name
+        path.write_text(text, encoding="utf-8", newline="\n")
+        if program:
+            path.chmod(0o755)
+
+    def run_bash(self, script, branch, tag):
+        """Runs script as GitHub runs a step's, in the sealed environment: its exit code, and what it printed."""
+        self.write("step.sh", script)
+        env = {"PATH": os.pathsep.join(str(self.root / name) for name in ("standins", "tools")),
+               "HOME": str(self.root / "home"), "GH_CONFIG_DIR": str(self.root / "gh-config"),  # and no GH_HOST
+               "GH_TOKEN": "not-a-token", "GITHUB_TOKEN": "not-a-token", "GITHUB_ACTIONS": "true",
+               "GITHUB_REPOSITORY": self.REPO, "GITHUB_SHA": self.SHA, "GITHUB_REF": f"refs/heads/{branch}",
+               "GITHUB_REF_NAME": branch, "GITHUB_SERVER_URL": "https://github.invalid", "GITHUB_RUN_NUMBER": "7",
+               "TAG": tag,  # the release job's
+               "STANDINS": (self.root / "standins").as_posix(), "STANDIN_LOG": str(self.root / "calls"),
+               "STANDIN_ANSWERS": str(self.root / "answers.json"), "TMP": str(self.root), "TEMP": str(self.root),
+               "MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"}  # Git Bash: arguments reach Python as they are
+        if os.name == "nt":
+            env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]  # Python on Windows needs it to start
+        done = subprocess.run([self.shell, "--noprofile", "--norc", "-eo", "pipefail", (self.root / "step.sh").as_posix()],
+                              cwd=self.root / "work", env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        return done.returncode, (done.stdout + done.stderr).decode("utf-8", "replace")
+
+    def run_steps(self, branch, tag, answers, *names):
+        """Runs the release job's steps by name, each in a bash of its own as GitHub does, until one fails. Returns the
+        last one's exit code, what they printed, and the stand-ins' calls, each [program, *arguments]."""
+        self.write("answers.json", json.dumps(answers))
+        self.write("calls", "")
+        printed = ""
+        for name in names:
+            run = re.search(r"\n +run: \|[^\n]*\n(.*)", step_of(self.release, name), re.S)[1]
+            ended, out = self.run_bash(SEALED + textwrap.dedent(run), branch, tag)
+            printed += out
+            self.assertNotEqual(ended, 98, out)  # gh or git wasn't the stand-in, so the step didn't start
+            if ended:
+                break
+        calls = [json.loads(line) for line in (self.root / "calls").read_text(encoding="utf-8").splitlines()]
+        return ended, printed, calls
+
+    # The stand-ins' answers, each [call, exit code, what it prints]
+
+    def gh(self, *args, ended=0, printed=""):
+        return [["gh", *args], ended, printed]
+
+    def get(self, path, status, body=None):
+        """gh api --include's answer to path: the HTTP status line, a header and a blank line, then the JSON."""
+        reason = {200: "OK", 404: "Not Found", 500: "Internal Server Error"}[status]
+        body = json.dumps({"message": reason} if body is None else body)
+        return self.gh("api", "--include", f"repos/{self.REPO}/{path}", ended=int(status != 200),
+                       printed=f"HTTP/2.0 {status} {reason}\nContent-Type: application/json; charset=utf-8\r\n\r\n{body}")
+
+    def unanswered(self, path):  # gh couldn't reach GitHub
+        return self.gh("api", "--include", f"repos/{self.REPO}/{path}", ended=1)
+
+    def ref(self, tag, at):
+        return self.get(f"git/ref/tags/{tag}", 200, {"ref": f"refs/tags/{tag}", "object": {"type": "commit", "sha": at}})
+
+    def listing(self, *releases, ended=0):
+        return self.gh("api", f"repos/{self.REPO}/releases?per_page=100", ended=ended,
+                       printed="" if ended else json.dumps(releases))
+
+    def tag_at(self, tag, at, ended=0):
+        return self.gh("api", f"repos/{self.REPO}/git/ref/tags/{tag}", "--jq", '.object.type + " " + .object.sha',
+                       ended=ended, printed="" if ended else f"commit {at}\n")
+
+    def make_tag(self, tag, ended=0):
+        return self.gh("api", "--method", "POST", f"repos/{self.REPO}/git/refs", "-f", f"ref=refs/tags/{tag}",
+                       "-f", f"sha={self.SHA}", ended=ended, printed="" if ended else "{}")
+
+    def create(self, tag, ended=0):
+        nightly = ["--prerelease"] if tag.count(".") == 3 else []
+        exe, deb, sums = self.files(tag)
+        return self.gh("release", "create", tag, "--repo", self.REPO, "--verify-tag", "--target", self.SHA, "--draft",
+                       *nightly, "--generate-notes", "--title", tag, f"installer/{exe}", f"deb/{deb}", sums, ended=ended)
+
+    def publish(self, id):
+        return self.gh("api", "--method", "PATCH", f"repos/{self.REPO}/releases/{id}", "-F", "draft=false",
+                       "-f", "make_latest=false")
+
+    def make_latest(self, id):
+        return self.gh("api", "--method", "PATCH", f"repos/{self.REPO}/releases/{id}", "-f", "make_latest=true")
+
+    def latest_is(self, release):
+        """GitHub's answer to which release is the latest: release, or None for none yet."""
+        return self.get("releases/latest", 404) if release is None else self.get("releases/latest", 200, release)
+
+    def delete(self, path, ended=0):
+        return self.gh("api", "--method", "DELETE", f"repos/{self.REPO}/{path}", ended=ended)
+
+    @staticmethod
+    def files(tag):
+        return f"mtg-sim-{tag[1:]}-setup.exe", f"mtg-sim_{tag[1:]}_amd64.deb", "SHA256SUMS"
+
+    def draft(self, id, tag, **fields):
+        """This workflow's draft of a release, with all of its files."""
+        return github_release(id, tag, prerelease=tag.count(".") == 3, draft=True, files=self.files(tag), **fields)
+
+    def nightlies(self, count):
+        """v0.1.0.1 to v0.1.0.<count>, with the IDs 201 on."""
+        return [github_release(200 + n, f"v0.1.0.{n}") for n in range(1, count + 1)]
+
+    def cleaned(self, nightly):
+        """The clean-up's calls for a nightly it deletes, once it has listed its tag at sha(ID): its tag first, so a
+        re-run still finds a release whose own delete failed."""
+        id, tag = nightly["id"], nightly["tag_name"]
+        return [self.get(f"releases/{id}", 200, nightly), self.ref(tag, sha(id)), self.delete(f"git/refs/tags/{tag}"),
+                self.delete(f"releases/{id}")]
+
+    @staticmethod
+    def asked(answers):
+        return [call for call, _, _ in answers]
+
+    @staticmethod
+    def writes(calls):
+        return [call for call in calls if "--method" in call or call[:2] == ["gh", "release"]]
+
+    def deletes(self, calls):
+        return [call[4].removeprefix(f"repos/{self.REPO}/") for call in calls if call[2:4] == ["--method", "DELETE"]]
+
+    # Publishing
+
+    def test_a_nightly_makes_its_tag_publishes_its_draft_then_keeps_the_newest_10(self):
+        tag = "v0.2.0.7"
+        older = [github_release(40 + n, f"v0.2.0.{n}") for n in range(1, 7)]
+        answers = [self.make_tag(tag), self.listing(*older), self.create(tag), self.listing(self.draft(55, tag), *older),
+                   self.tag_at(tag, self.SHA), self.publish(55),
+                   self.listing(github_release(55, tag, files=self.files(tag)), *older)]  # 7 nightlies: none deleted
+        ended, printed, calls = self.run_steps("nightly", tag, answers, RESERVE, PUBLISH, CLEAN_UP)
+        self.assertEqual(ended, 0, printed)
+        self.assertEqual(calls, self.asked(answers))
+
+    def test_main_makes_its_tag_publishes_its_draft_then_makes_it_the_latest_release(self):
+        tag = "v0.2.0"
+        old, mine = github_release(30, "v0.1.0", prerelease=False), github_release(60, tag, prerelease=False)
+        published = [self.make_tag(tag), self.listing(old), self.create(tag), self.listing(self.draft(60, tag), old),
+                     self.tag_at(tag, self.SHA), self.publish(60)]  # not as the latest, whatever the order runs end in
+        with self.subTest("after another release"):
+            answers = [*published, self.listing(mine, old), self.latest_is(old), self.make_latest(60),
+                       self.listing(mine, old), self.latest_is(mine)]
+            ended, printed, calls = self.run_steps("main", tag, answers, RESERVE, PUBLISH, LATEST)
+            self.assertEqual(ended, 0, printed)
+            self.assertEqual(calls, self.asked(answers))
+        with self.subTest("as the first release"):
+            answers = [*published, self.listing(mine), self.latest_is(None), self.make_latest(60), self.listing(mine),
+                       self.latest_is(mine)]
+            ended, printed, calls = self.run_steps("main", tag, answers, RESERVE, PUBLISH, LATEST)
+            self.assertEqual(ended, 0, printed)
+            self.assertEqual(calls, self.asked(answers))
+
+    def test_an_older_release_published_after_a_newer_one_never_becomes_the_latest(self):
+        tag = "v0.2.0"
+        mine, newer = github_release(60, tag, prerelease=False), github_release(70, "v0.2.1", prerelease=False)
+        # a re-run, after v0.2.1 was published
+        answers = [self.make_tag(tag, ended=1), self.tag_at(tag, self.SHA), self.listing(newer), self.create(tag),
+                   self.listing(self.draft(60, tag), newer), self.tag_at(tag, self.SHA), self.publish(60),
+                   self.listing(mine, newer), self.latest_is(newer)]
+        ended, printed, calls = self.run_steps("main", tag, answers, RESERVE, PUBLISH, LATEST)
+        self.assertEqual(ended, 0, printed)
+        self.assertEqual(calls, self.asked(answers))
+        self.assertFalse([call for call in calls if "make_latest=true" in call])
+
+    def test_a_run_that_overlaps_another_leaves_the_highest_release_the_latest(self):
+        old, mine = github_release(30, "v0.1.0", prerelease=False), github_release(60, "v0.2.0", prerelease=False)
+        newer = github_release(70, "v0.2.1", prerelease=False)
+        with self.subTest("seen only on the second look"):  # published after this run's first look
+            answers = [self.listing(mine, old), self.latest_is(old), self.make_latest(60),
+                       self.listing(newer, mine, old), self.latest_is(mine), self.make_latest(70),
+                       self.listing(newer, mine, old), self.latest_is(newer)]
+            ended, printed, calls = self.run_steps("main", "v0.2.0", answers, LATEST)
+            self.assertEqual(ended, 0, printed)
+            self.assertEqual(calls, self.asked(answers))
+        with self.subTest("never settling"):
+            answers = [*[self.listing(mine, old), self.latest_is(old), self.make_latest(60)] * 3, self.listing(mine, old),
+                       self.latest_is(old)]
+            ended, printed, calls = self.run_steps("main", "v0.2.0", answers, LATEST)
+            self.assertEqual(ended, 1)
+            self.assertIn("::error::The latest release still isn't the highest one after 3 changes, so this step stops.\n",
+                          printed)
+            self.assertEqual(calls, self.asked(answers))
+
+    def test_a_look_up_that_fails_leaves_the_latest_release_as_it_is(self):
+        mine = github_release(60, "v0.2.0", prerelease=False)
+        cases = {"the list of releases": [self.listing(ended=1)],
+                 "a list that isn't one": [self.gh("api", f"repos/{self.REPO}/releases?per_page=100",
+                                                   printed='{"message": "Moved"}'), self.latest_is(mine)],
+                 "the latest release": [self.listing(mine), self.get("releases/latest", 500)],
+                 "no answer at all": [self.listing(mine), self.unanswered("releases/latest")],
+                 "no release to make the latest": [self.listing(), self.latest_is(None)]}
+        for what, answers in cases.items():
+            with self.subTest(what):
+                ended, printed, calls = self.run_steps("main", "v0.2.0", answers, LATEST)
+                self.assertEqual(ended, 1, printed)
+                self.assertEqual((calls, self.writes(calls)), (self.asked(answers), []))
+                if what != "the list of releases":  # gh says why itself
+                    self.assertIn("::error::", printed)
+
+    def test_a_tag_another_commit_takes_after_the_check_gets_nothing_published_under_it(self):
+        tag = "v0.2.0.7"
+        with self.subTest("before the release job makes it"):
+            answers = [self.make_tag(tag, ended=1), self.tag_at(tag, self.OTHER)]
+            ended, printed, calls = self.run_steps("nightly", tag, answers, RESERVE, PUBLISH)
+            self.assertEqual(ended, 1)
+            self.assertIn(f"::error::{tag} is already released; bump the version in pyproject.toml\n", printed)
+            self.assertEqual(calls, self.asked(answers))
+        with self.subTest("while its draft is made"):
+            answers = [self.listing(), self.create(tag), self.listing(self.draft(55, tag)), self.tag_at(tag, self.OTHER)]
+            ended, printed, calls = self.run_steps("nightly", tag, answers, PUBLISH)
+            self.assertEqual(ended, 1)
+            self.assertIn(f"::error::The tag {tag} isn't at this commit any more, so its release stays a draft.\n",
+                          printed)
+            self.assertEqual(calls, self.asked(answers))  # never made public
+        with self.subTest("where GitHub doesn't say"):
+            answers = [self.make_tag(tag, ended=1), self.tag_at(tag, self.SHA, ended=1)]
+            ended, printed, calls = self.run_steps("nightly", tag, answers, RESERVE, PUBLISH)
+            self.assertEqual(ended, 1)
+            self.assertIn(f"::error::Couldn't make the tag {tag}, or find out where it is.\n", printed)
+            self.assertEqual(calls, self.asked(answers))
+
+    def test_a_failed_upload_publishes_nothing_and_a_re_run_goes_on_from_the_tag(self):
+        tag = "v0.2.0.7"
+        exe, deb, sums = self.files(tag)
+        answers = [self.make_tag(tag), self.listing(), self.create(tag, ended=1)]
+        ended, printed, calls = self.run_steps("nightly", tag, answers, RESERVE, PUBLISH, CLEAN_UP)
+        self.assertEqual(ended, 1)
+        self.assertEqual(calls, self.asked(answers))  # its draft never made public
+
+        leftover = github_release(41, tag, draft=True, files=(exe,))
+        leftover["assets"].append({"name": deb, "state": "starter"})  # never uploaded
+        published = github_release(42, tag, files=(exe, deb, sums))
+        answers = [self.make_tag(tag, ended=1), self.tag_at(tag, self.SHA), self.listing(leftover),
+                   self.delete("releases/41"), self.create(tag), self.listing(self.draft(42, tag)),
+                   self.tag_at(tag, self.SHA), self.publish(42), self.listing(published)]
+        ended, printed, calls = self.run_steps("nightly", tag, answers, RESERVE, PUBLISH, CLEAN_UP)
+        self.assertEqual(ended, 0, printed)
+        self.assertIn(f"{tag} is at this commit already, from an earlier try of this run: going on from there.", printed)
+        self.assertEqual(calls, self.asked(answers))
+
+        # once it's published, as when only the clean-up failed: nothing is published again
+        answers = [self.make_tag(tag, ended=1), self.tag_at(tag, self.SHA), self.listing(published),
+                   self.listing(published)]
+        ended, printed, calls = self.run_steps("nightly", tag, answers, RESERVE, PUBLISH, CLEAN_UP)
+        self.assertEqual(ended, 0, printed)
+        self.assertIn(f"{tag} is published already, by an earlier try of this run.", printed)
+        self.assertEqual(calls, self.asked(answers))
+
+    def test_publishing_stops_at_a_draft_it_did_not_make_or_a_release_missing_a_file(self):
+        tag = "v0.2.0.7"
+        short = self.draft(55, tag)
+        del short["assets"][1]
+        cases = {"someone's draft of this release": [self.listing(self.draft(41, tag, author="someone"))],
+                 "its new draft missing a file": [self.listing(), self.create(tag), self.listing(short)],
+                 "this release published missing a file": [self.listing({**short, "draft": False})]}
+        for what, answers in cases.items():
+            with self.subTest(what):
+                ended, printed, calls = self.run_steps("nightly", tag, answers, PUBLISH)
+                self.assertEqual(ended, 1)
+                self.assertIn("::error::", printed)
+                self.assertEqual(calls, self.asked(answers))  # nothing deleted or made public
+
+    # Cleaning up
+
+    def test_the_clean_up_deletes_the_3_oldest_of_13_nightlies_by_id_with_their_tags(self):
+        nightlies = self.nightlies(13)
+        answers = [self.listing(*nightlies[::-1], github_release(150, "v0.1.0", prerelease=False),
+                                self.draft(300, "v0.1.1.1"))]
+        for nightly in nightlies[:3]:
+            answers += self.cleaned(nightly)
+        ended, printed, calls = self.run_steps("nightly", "v0.1.0.13", answers, CLEAN_UP)
+        self.assertEqual(ended, 0, printed)
+        self.assertEqual(calls, self.asked(answers))
+        self.assertEqual(self.deletes(calls), [path for n in (1, 2, 3)
+                                               for path in (f"git/refs/tags/v0.1.0.{n}", f"releases/20{n}")])
+
+    def test_a_nightly_changed_since_the_listing_is_not_deleted(self):
+        nightlies = self.nightlies(11)
+        listed = [self.listing(*nightlies)]
+        changes = {"made a release": {"prerelease": False}, "moved to another tag": {"tag_name": "v0.1.0.1-old"},
+                   "moved to another commit": {"target_commitish": self.OTHER}, "made by someone": {"author": {"login": "someone"}}}
+        for what, change in changes.items():
+            with self.subTest(what):
+                answers = [*listed, self.get("releases/201", 200, {**nightlies[0], **change})]
+                ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
+                self.assertEqual(ended, 1)
+                self.assertIn("::error::The nightly v0.1.0.1 changed after it was listed, so it isn't deleted.\n",
+                              printed)
+                self.assertEqual((calls, self.writes(calls)), (self.asked(answers), []))
+        with self.subTest("made a draft with its tag still there"):
+            answers = [*listed, self.get("releases/201", 200, {**nightlies[0], "draft": True}), self.ref("v0.1.0.1", sha(201))]
+            ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
+            self.assertEqual(ended, 1)
+            self.assertIn("::error::The nightly v0.1.0.1 was made a draft with its tag still there, so it isn't deleted.\n",
+                          printed)
+            self.assertEqual((calls, self.writes(calls)), (self.asked(answers), []))
+        with self.subTest("its tag moved"):
+            answers = [*listed, self.get("releases/201", 200, nightlies[0]), self.ref("v0.1.0.1", self.OTHER)]
+            ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
+            self.assertEqual(ended, 1)
+            self.assertIn(MOVED.format(tag="v0.1.0.1"), printed)
+            self.assertEqual((calls, self.writes(calls)), (self.asked(answers), []))
+
+    def test_a_nightly_whose_release_does_not_record_a_full_commit_sha_is_not_deleted(self):
+        nightlies = self.nightlies(11)
+        answers = [self.listing({**nightlies[0], "target_commitish": "nightly"}, *nightlies[1:])]
+        ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
+        self.assertEqual(ended, 1)
+        self.assertIn("::error::The nightly v0.1.0.1 doesn't record the commit it was built from, so it isn't deleted.\n",
+                      printed)
+        self.assertEqual((calls, self.writes(calls)), (self.asked(answers), []))
+
+    def test_a_nightly_already_deleted_is_skipped_and_its_tag_never_deleted_without_it(self):
+        answers = [self.listing(*self.nightlies(11)), self.get("releases/201", 404)]
+        ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
+        self.assertEqual(ended, 0, printed)
+        self.assertEqual((calls, self.writes(calls)), (self.asked(answers), []))
+        self.assertIn("The nightly v0.1.0.1 is already deleted.", printed)
+
+    def test_a_re_run_finishes_a_clean_up_that_failed_partway(self):
+        nightlies, oldest = self.nightlies(11), self.nightlies(1)[0]
+        with self.subTest("its tag deleted and its release not"):
+            answers = [self.listing(*nightlies), self.get("releases/201", 200, oldest), self.ref("v0.1.0.1", sha(201)),
+                       self.delete("git/refs/tags/v0.1.0.1"), self.delete("releases/201", ended=1),
+                       self.get("releases/201", 200, oldest)]
+            ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
+            self.assertEqual(ended, 1)
+            self.assertEqual(calls, self.asked(answers))
+            # its re-run lists 10 other nightlies and that one, without its tag: published still, or made a draft
+            for left, looked in (oldest, []), ({**oldest, "draft": True}, [self.get("git/ref/tags/v0.1.0.1", 404)]):
+                with self.subTest(draft=left["draft"]):
+                    answers = [self.listing(*nightlies[1:], left), *looked, self.get("releases/201", 200, left),
+                               self.get("git/ref/tags/v0.1.0.1", 404), self.delete("releases/201")]
+                    ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
+                    self.assertEqual(ended, 0, printed)
+                    self.assertEqual(calls, self.asked(answers))
+                    self.assertEqual(self.deletes(calls), ["releases/201"])  # by ID, and no tag deleted
+        with self.subTest("its tag not deleted"):
+            answers = [self.listing(*nightlies), self.get("releases/201", 200, oldest), self.ref("v0.1.0.1", sha(201)),
+                       self.delete("git/refs/tags/v0.1.0.1", ended=1), self.ref("v0.1.0.1", sha(201))]
+            ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
+            self.assertEqual(ended, 1)
+            self.assertIn("::error::A delete failed, and what it deletes is still there.\n", printed)
+            self.assertEqual(calls, self.asked(answers))  # nothing changed: the re-run deletes both
+            answers = [self.listing(*nightlies), *self.cleaned(oldest)]
+            ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
+            self.assertEqual(ended, 0, printed)
+            self.assertEqual(self.deletes(calls), ["git/refs/tags/v0.1.0.1", "releases/201"])
+        with self.subTest("its tag not deleted, then moved before the re-run"):
+            # the nightly's release stays as it was: only its own record of the commit shows the tag moved
+            answers = [self.listing(*nightlies), self.get("releases/201", 200, oldest), self.ref("v0.1.0.1", sha(201)),
+                       self.delete("git/refs/tags/v0.1.0.1", ended=1), self.ref("v0.1.0.1", sha(201))]
+            ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
+            self.assertEqual(ended, 1)
+            self.assertEqual(calls, self.asked(answers))
+            answers = [self.listing(*nightlies), self.get("releases/201", 200, oldest), self.ref("v0.1.0.1", self.OTHER)]
+            ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
+            self.assertEqual(ended, 1)
+            self.assertIn(MOVED.format(tag="v0.1.0.1"), printed)
+            self.assertEqual((calls, self.writes(calls)), (self.asked(answers), []))  # its only read of the tag: at B
+        with self.subTest("its tag moved while the re-run deletes it"):
+            answers = [self.listing(*nightlies), self.get("releases/201", 200, oldest), self.ref("v0.1.0.1", self.OTHER)]
+            ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
+            self.assertEqual(ended, 1)
+            self.assertIn(MOVED.format(tag="v0.1.0.1"), printed)
+            self.assertEqual((calls, self.writes(calls)), (self.asked(answers), []))
+
+    def test_a_nightlys_draft_with_its_tag_is_left_alone(self):
+        nightlies = self.nightlies(11)
+        underway = self.draft(300, "v0.1.0.12")  # its tag made first: the newest, so never picked
+        stuck = github_release(150, "v0.1.0.0", draft=True)  # old, but its tag is there: a publish that never finished
+        answers = [self.listing(underway, *nightlies, stuck), self.ref("v0.1.0.0", sha(150)), *self.cleaned(nightlies[0])]
+        ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
+        self.assertEqual(ended, 0, printed)
+        self.assertEqual(calls, self.asked(answers))
+        self.assertEqual(self.deletes(calls), ["git/refs/tags/v0.1.0.1", "releases/201"])
+
+    def test_a_nightlys_draft_that_gets_its_tag_back_after_the_listing_is_left_alone(self):
+        # listed without its tag, as a clean-up that failed would leave it, then its tag made again, as by a re-run
+        # of its publish: a publish not finished, whatever commit the tag is at
+        nightlies = self.nightlies(12)
+        draft = {**nightlies[0], "draft": True}
+        for at in sha(201), self.OTHER:
+            with self.subTest(at=at):
+                answers = [self.listing(draft, *nightlies[1:]), self.get("git/ref/tags/v0.1.0.1", 404),
+                           self.get("releases/201", 200, draft), self.ref("v0.1.0.1", at), *self.cleaned(nightlies[1])]
+                ended, printed, calls = self.run_steps("nightly", "v0.1.0.12", answers, CLEAN_UP)
+                self.assertEqual(ended, 0, printed)
+                self.assertIn("The nightly v0.1.0.1 is a draft with its tag again, a publish not finished: left alone.",
+                              printed)
+                self.assertEqual(calls, self.asked(answers))
+                self.assertEqual(self.deletes(calls), ["git/refs/tags/v0.1.0.2", "releases/202"])  # the next one only
+
+    def test_a_delete_that_fails_is_fine_only_if_another_runs_clean_up_deleted_it_first(self):
+        nightly = self.nightlies(11)[0]
+        listed = [self.listing(*self.nightlies(11)), self.get("releases/201", 200, nightly), self.ref("v0.1.0.1", sha(201)),
+                  self.delete("git/refs/tags/v0.1.0.1", ended=1)]
+        with self.subTest("deleted by the other run"):
+            answers = [*listed, self.get("git/ref/tags/v0.1.0.1", 404), self.delete("releases/201", ended=1),
+                       self.get("releases/201", 404)]
+            ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
+            self.assertEqual(ended, 0, printed)
+            self.assertEqual(calls, self.asked(answers))
+        with self.subTest("still there"):
+            answers = [*listed, self.ref("v0.1.0.1", sha(201))]
+            ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
+            self.assertEqual(ended, 1)
+            self.assertIn("::error::A delete failed, and what it deletes is still there.\n", printed)
+            self.assertEqual(calls, self.asked(answers))
+
+    def test_a_look_up_that_fails_stops_the_clean_up_before_it_deletes_anything(self):
+        nightlies = self.nightlies(11)
+        listing = self.listing(*nightlies)
+        cases = {"the list of releases": [self.listing(ended=1)],
+                 "a draft's tag, as it's listed": [self.listing({**nightlies[0], "draft": True}, *nightlies[1:]),
+                                                   self.get("git/ref/tags/v0.1.0.1", 500)],
+                 "the nightly": [listing, self.unanswered("releases/201")],
+                 "the tag, before it's deleted": [listing, self.get("releases/201", 200, nightlies[0]),
+                                                  self.unanswered("git/ref/tags/v0.1.0.1")]}
+        for what, answers in cases.items():
+            with self.subTest(what):
+                ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
+                self.assertEqual(ended, 1, printed)
+                self.assertEqual((calls, self.writes(calls)), (self.asked(answers), []))  # and nothing asked after it
+                if what != "the list of releases":  # gh says why itself
+                    self.assertIn("::error::GitHub didn't answer a look-up", printed)
 
 
 class ReadmeTest(unittest.TestCase):
@@ -458,6 +1236,39 @@ class ReadmeTest(unittest.TestCase):
         self.assertRegex(checks, r"\n\d\. Check the release on GitHub\..*`mtg-sim-X\.Y\.Z-setup\.exe`.*`mtg-sim_X\.Y\.Z_amd64\.deb`"
                                  r".*`SHA256SUMS`.*\*\*Help > Check for updates\*\*")
 
+    def test_the_releases_section_describes_nightly_builds_and_releases_made_on_merge(self):
+        releases = heading(self.readme, "Releases")
+        for words in ("each merge into `nightly`", "`vX.Y.Z.N`", "run number", "never marked as the latest release",
+                      "never commits it", "`0.1.0` < `0.1.0.7` < `0.1.1`", "newest 10", "deleted with their tags",
+                      "Releases are never deleted", "each merge into `main`", "publishes nothing",
+                      '"vX.Y.Z is already released; bump the version in pyproject.toml"', "The merge makes the release.",
+                      "Every merge gets its own release", "published out of order", "still order by version",
+                      "`0.1.1` < `0.1.1.8`", "doesn't downgrade the app", "a release with a higher X.Y.Z",
+                      "The highest release by version is the latest", "even when an older one is published after it"):
+            self.assertIn(words, releases)
+        for words in "one at a time", "keeps only the newest", "newer than every nightly":
+            self.assertNotIn(words, releases)  # no merge waits for another; a nightly after the bump is newer
+        self.assertIn('echo "::error::$TAG is already released; bump the version in pyproject.toml"',
+                      read(".github/workflows/release.yml"))  # the message the README quotes
+        for words in "git tag", "git push":
+            self.assertNotIn(words, releases)  # the release makes its tag
+
+    def test_the_ci_section_describes_what_runs_on_a_push_to_nightly_and_to_main(self):
+        ci = heading(self.readme, "Continuous integration")
+        for words in ("`.github/workflows/release.yml` runs on every push to `nightly` and to `main`", "`X.Y.Z.N`",
+                      "already released", "for that run only", "with a call that fails if the tag is there",
+                      "only once every file is uploaded and the tag is still at that commit", "newest 10", "by their IDs",
+                      "its tag only while it's at the commit the nightly was built from, as its release records it", "The release job is the only one that can write",
+                      "re-run its failed jobs", "goes on from there", "never public with a file missing",
+                      "**Re-run all jobs** stops at the first check", "never as the latest",
+                      "makes the highest release by version the latest", "looks again after each change",
+                      "each after its tag", "never deletes a tag without its nightly",
+                      "A re-run finds a nightly whose tag was deleted",
+                      "leaves alone a nightly's draft that still has its tag or gets it back"):
+            self.assertIn(words, ci)
+        for words in "one at a time", "clean-up job", "clean-up at a time":
+            self.assertNotIn(words, ci)  # the clean-up is the release job's last step, and no run waits for another
+
     def test_the_update_section_covers_the_app_and_updating_by_hand(self):
         self.assertIn('CHECK_FOR_UPDATES = "Check for &updates..."', read("desktop/window.py"))  # in the Help menu
         update = heading(self.readme, "Update the app")
@@ -467,8 +1278,13 @@ class ReadmeTest(unittest.TestCase):
                       "choose **Install and close** again", "without `ANTHROPIC_API_KEY`",
                       "`sudo apt install`", "never asks for admin rights", "By hand",
                       "[Install on Windows](#install-on-windows)", "[Install on Ubuntu](#install-on-ubuntu)",
-                      "settings, matchups and `run/` folders stay"):
+                      "settings, matchups and `run/` folders stay", "not named `vX.Y.Z` or `vX.Y.Z.N`",
+                      "**Get nightly builds**", "off by default", "nightly pre-releases included", "can have bugs",
+                      "`mtg-sim-X.Y.Z.N-setup.exe`", "[Releases](#releases)", "doesn't downgrade the app",
+                      "a release with a higher X.Y.Z"):
             self.assertIn(words, update)
+        self.assertNotIn("newer than every nightly", update)  # a nightly built after the bump is newer than its release
+        self.assertIn('"Get &nightly builds"', read("desktop/window.py"))  # in File > Settings
         for title in "Install on Windows", "Install on Ubuntu":
             self.assertIn("[Update the app](#update-the-app)", heading(self.readme, title), title)
 
@@ -476,7 +1292,7 @@ class ReadmeTest(unittest.TestCase):
         folder = heading(self.readme, "Build the app folder")
         self.assertIn("the fonts with their licenses, and `pyproject.toml` for the app's version", folder)
         self.assertIn("ends with code 0, or with 1 if the fonts didn't load, or if the app's version couldn't be read "
-                      "from that `pyproject.toml` or isn't three numbers, X.Y.Z.", folder)
+                      "from that `pyproject.toml` or isn't X.Y.Z, or a nightly build's X.Y.Z.N.", folder)
 
 
 if __name__ == "__main__":

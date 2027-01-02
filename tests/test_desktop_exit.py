@@ -112,9 +112,11 @@ class SelfTestTest(unittest.TestCase):
     def test_the_self_test_reads_the_apps_version_from_where_check_for_updates_reads_it(self):
         with tempfile.TemporaryDirectory() as folder:
             good = Path(folder) / "good.toml"
-            good.write_text('[project]\nversion = "0.2.0"\n', encoding="utf-8")
-            done = self.self_test("-c", VERSION_FROM, str(good))
-            self.assertEqual((done.returncode, done.stdout, errors(done.stderr)), (0, "", ""))
+            for version in "0.2.0", "0.2.0.7":  # a release, and a nightly build
+                with self.subTest(version):
+                    good.write_text(f'[project]\nversion = "{version}"\n', encoding="utf-8")
+                    done = self.self_test("-c", VERSION_FROM, str(good))
+                    self.assertEqual((done.returncode, done.stdout, errors(done.stderr)), (0, "", ""))
             for name, text in ("missing", None), ("no version", '[project]\nname = "mtg-sim"\n'), ("not TOML", "[project"):
                 with self.subTest(name):
                     path = Path(folder) / f"{name}.toml"
@@ -124,18 +126,18 @@ class SelfTestTest(unittest.TestCase):
                     self.assertEqual(done.returncode, 1)
                     self.assertIn(f"The app's version couldn't be read from {path}.", done.stderr)
 
-    def test_the_self_test_fails_if_the_apps_version_is_not_three_numbers(self):
+    def test_the_self_test_fails_if_the_apps_version_is_not_three_or_four_numbers(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "pyproject.toml"
-            for toml, found in (('"1.x.3"', "'1.x.3'"), ('"1.2"', "'1.2'"), ('"1.2.3.4"', "'1.2.3.4'"), ('""', "''"),
+            for toml, found in (('"1.x.3"', "'1.x.3'"), ('"1.2"', "'1.2'"), ('"1.2.3.4.5"', "'1.2.3.4.5'"), ('""', "''"),
                                 ("1", "1")):
                 with self.subTest(version=toml):
                     path.write_text(f"[project]\nversion = {toml}\n", encoding="utf-8")
                     done = self.self_test("-c", VERSION_FROM, str(path))
                     # exactly the message: an uncaught SimError would end with 1 too, in a traceback
                     self.assertEqual((done.returncode, errors(done.stderr).strip()),
-                                     (1, f"The app's version in {path} is {found}, not three numbers (X.Y.Z), so the "
-                                         "app can't compare it with GitHub's releases."))
+                                     (1, f"The app's version in {path} is {found}, not three or four numbers (X.Y.Z or "
+                                         "X.Y.Z.N), so the app can't compare it with GitHub's releases."))
 
 
 if __name__ == "__main__":
