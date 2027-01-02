@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QKeySequence
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
                                QFrame, QHBoxLayout, QHeaderView, QLineEdit, QMainWindow, QMessageBox,
                                QPlainTextEdit, QPushButton, QSizePolicy, QStackedWidget, QTableWidget,
@@ -453,7 +453,11 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Sealed deck sim")
         self.setMinimumWidth(560)
         self.resize(QSize(1280, 760).boundedTo(self.screen().availableSize()))
-        self.settings_action = self.menuBar().addMenu("&File").addAction("&Settings...", self.open_settings)
+        file_menu = self.menuBar().addMenu("&File")
+        self.settings_action = file_menu.addAction("&Settings...", self.open_settings)
+        file_menu.addSeparator()
+        self.exit_action = file_menu.addAction("E&xit", self.close)  # close() asks first during a build or a test
+        self.exit_action.setShortcuts(QKeySequence.StandardKey.Quit)  # Ctrl+Q on Ubuntu, none on Windows
         self.update_action = self.menuBar().addMenu("&Help").addAction(CHECK_FOR_UPDATES, self.check_for_updates)
         self.updating = None  # the Task of the update check or download that is running; only one at a time
         self.page = None  # the open matchup
