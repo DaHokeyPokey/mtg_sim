@@ -8,8 +8,8 @@ on:
 
 permissions: {}
 
-# No limit on runs at once: a run waiting for another could be dropped, with its merge's release. Versions don't clash:
-# a nightly's has its run number, and a version already released fails the tag check.
+# No limit on runs at once: a run waiting for another could be dropped, with its merge's release. Runs don't clash: each
+# makes its own tag with a call that fails if the tag is there, and a clean-up deletes only what's still as it listed it.
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -45,7 +45,7 @@ jobs:
       - name: Fail if this version is already released
         env:
           TAG: v${{ steps.version.outputs.version }}
-        run: | # a release's tag is made with it; git ls-remote ends with 2 when the tag isn't there
+        run: | # before anything is built; git ls-remote ends with 2 when the tag isn't there
           code=0
           git ls-remote --exit-code --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/$TAG" || code=$?
           if [ "$code" = 0 ]; then
@@ -65,7 +65,7 @@ jobs:
     permissions:
       contents: read
 
-  release: # with clean-up, the only jobs that can write
+  release: # the only job that can write
     needs: [check, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -89,65 +89,144 @@ jobs:
           (cd installer && sha256sum "mtg-sim-${TAG#v}-setup.exe") > SHA256SUMS
           (cd deb && sha256sum "mtg-sim_${TAG#v}_amd64.deb") >> SHA256SUMS
 
-      - name: Fail if this version is already released
-        run: | # again, just before the release makes its tag: one pushed by hand since the check mustn't get this release
-          code=0
-          git ls-remote --exit-code --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/$TAG" || code=$?
-          if [ "$code" = 0 ]; then
+      - name: Make the tag at this commit, unless an earlier try of this run made it
+        run: | # with a call that fails if the tag is there, so a tag pushed since the check can't get this release
+          if gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA" > /dev/null; then
+            exit 0
+          fi
+          if ! at=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha'); then
+            echo "::error::Couldn't make the tag $TAG, or find out where it is."
+            exit 1
+          fi
+          if [ "$at" != "commit $GITHUB_SHA" ]; then
             echo "::error::$TAG is already released; bump the version in pyproject.toml"
             exit 1
           fi
-          if [ "$code" != 2 ]; then
-            echo "::error::Couldn't ask GitHub whether $TAG is already released (git ls-remote ended with code $code)."
+          echo "$TAG is at this commit already, from an earlier try of this run: going on from there."
+
+      - name: Publish the release, with the installer, the .deb and SHA256SUMS
+        run: | # as a draft first, made public once it has every file and the tag is still at this commit
+          nightly=()
+          latest=true
+          if [ "$GITHUB_REF_NAME" = nightly ]; then
+            nightly=(--prerelease)
+            latest=false # never the latest release, all that Check for updates reads by default
+          fi
+          # drafts [ready]: lists the releases, then puts in the file found this release's drafts by ID, or "published"
+          # if an earlier try of this run published it; with ready, the ID of its one draft, once it has every file
+          drafts() {
+            gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json
+            python3 - "$@" <<'EOF'
+          import json, os, sys
+          def stop(message):
+              print(f"::error::{message}")
+              sys.exit(1)
+          tag = os.environ["TAG"]
+          files = {(name, "uploaded") for name in (f"mtg-sim-{tag[1:]}-setup.exe", f"mtg-sim_{tag[1:]}_amd64.deb", "SHA256SUMS")}
+          def complete(release):
+              return {(asset["name"], asset["state"]) for asset in release["assets"]} == files
+          with open("releases.json", encoding="utf-8") as file:
+              releases = [release for release in json.load(file) if release["tag_name"] == tag]
+          published = [release for release in releases if not release["draft"]]
+          drafts = [release for release in releases if release["draft"]]
+          if published:  # the tag is at this commit, so by an earlier try of this run
+              if not complete(published[0]):
+                  stop(f"{tag} is published without all of its files: attach them by hand.")
+              found = "published"
+          elif any(release["author"]["login"] != "github-actions[bot]" for release in drafts):
+              stop(f"A draft of {tag} that this workflow didn't make is in the way: delete it, then re-run the failed jobs.")
+          elif sys.argv[1:] == ["ready"]:
+              if len(drafts) != 1 or not complete(drafts[0]):
+                  stop(f"The draft of {tag} isn't there with every file, so it isn't published.")
+              found = str(drafts[0]["id"])
+          else:
+              found = " ".join(str(release["id"]) for release in drafts)
+          with open("found", "w", encoding="utf-8") as file:
+              file.write(found)
+          EOF
+          }
+          drafts
+          if [ "$(< found)" = published ]; then
+            echo "$TAG is published already, by an earlier try of this run."
+            exit 0
+          fi
+          for id in $(< found); do # an earlier try's, never public: a new draft replaces it, whatever files it has
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$id" > /dev/null
+          done
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft "${nightly[@]}" --generate-notes --title "$TAG" "installer/mtg-sim-${TAG#v}-setup.exe" "deb/mtg-sim_${TAG#v}_amd64.deb" SHA256SUMS
+          drafts ready
+          id=$(< found)
+          if ! at=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha') || [ "$at" != "commit $GITHUB_SHA" ]; then
+            echo "::error::The tag $TAG isn't at this commit any more, so its release stays a draft."
             exit 1
           fi
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false -f "make_latest=$latest" > /dev/null
 
-      - name: Create the release and its tag, with the installer, the .deb and SHA256SUMS
-        run: | # the tag at the pushed commit; a tag made with the run's token starts no workflow
-          nightly=()
-          if [ "$GITHUB_REF_NAME" = nightly ]; then
-            nightly=(--prerelease --latest=false) # never the latest release, all that Check for updates reads by default
-          fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" "${nightly[@]}" --generate-notes --title "$TAG" "installer/mtg-sim-${TAG#v}-setup.exe" "deb/mtg-sim_${TAG#v}_amd64.deb" SHA256SUMS
-
-  clean-up: # on nightly, after its release; the only other job that can write
-    needs: release
-    if: github.ref_name == 'nightly'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    concurrency: # one clean-up at a time; a newer one waiting in place of an older one still deletes all that's old
-      group: release-nightly-cleanup
-      cancel-in-progress: false
-    env:
-      GH_TOKEN: ${{ github.token }}
-    steps:
       - name: Keep the newest 10 nightlies, and delete the older ones with their tags
-        run: | # a nightly is a pre-release named vX.Y.Z.N: a release is never deleted
-          gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1000 --json tagName,isPrerelease > releases.json
+        if: github.ref_name == 'nightly'
+        run: | # a nightly is a pre-release named vX.Y.Z.N, deleted by ID only while it's still as listed; never a release
+          # look PATH WHAT...: asks GitHub for PATH, then puts what its answer says in the file found, or stops here
+          look() {
+            gh api --include "repos/$GITHUB_REPOSITORY/$1" > answer || true # read below: a failure has no 200 or 404
+            python3 - "${@:2}" <<'EOF'
+          import json, sys
+          def stop(message):
+              print(f"::error::{message}")
+              sys.exit(1)
+          with open("answer", encoding="utf-8") as file:
+              lines = file.read().splitlines()  # gh's --include: the HTTP status line, headers, a blank line, the JSON
+          status = lines[0].split()[1] if lines and lines[0].startswith("HTTP/") else "none"
+          if status not in ("200", "404"):
+              stop(f"GitHub didn't answer a look-up (status {status}), so the clean-up stops here.")
+          answer = json.loads("\n".join(lines[lines.index("") + 1:])) if status == "200" else None
+          what, *args = sys.argv[1:]
+          found = ""
+          if what == "release":  # the nightly with the ID args[0]: still as listed, or gone
+              with open("releases.json", encoding="utf-8") as file:
+                  [listed] = [release for release in json.load(file) if str(release["id"]) == args[0]]
+              if answer and any(answer[key] != listed[key] for key in ("id", "tag_name", "draft", "prerelease", "target_commitish")):
+                  stop(f"The nightly {listed['tag_name']} changed after it was listed, so it isn't deleted.")
+              found = "still" if answer else "gone"
+          elif what == "tag":  # where the tag is, or gone
+              found = f"{answer['object']['type']} {answer['object']['sha']}" if answer else "gone"
+          elif what == "untaken":  # no release of the tag, but the nightly with the ID args[0] just deleted
+              if answer and str(answer["id"]) != args[0]:
+                  stop(f"Another release has taken the tag {answer['tag_name']}, so it isn't deleted.")
+          elif answer:  # deleted: gone after a delete that failed, as when another run's clean-up deleted it first
+              stop("A delete failed, and what it deletes is still there.")
+          with open("found", "w", encoding="utf-8") as file:
+              file.write(found)
+          EOF
+          }
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json
+          # shortcut: only the newest 100 releases are read; page through them if releases and nightlies ever pass 100
           python3 - <<'EOF' > old-nightlies
           import json, re
-          with open("releases.json", encoding="utf-8") as f:
-              releases = json.load(f)
-          nightlies = sorted((tuple(map(int, release["tagName"][1:].split("."))), release["tagName"]) for release in releases
-                             if release["isPrerelease"] and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+", release["tagName"]))
-          for _, tag in nightlies[:-10]:  # all but the newest 10, by version
-              print(tag)
+          with open("releases.json", encoding="utf-8") as file:
+              releases = json.load(file)
+          nightlies = sorted((tuple(map(int, release["tag_name"][1:].split("."))), release["id"], release["tag_name"])
+                             for release in releases if release["prerelease"] and not release["draft"]
+                             and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+", release["tag_name"]))
+          for _, id, tag in nightlies[:-10]:  # all but the newest 10 by version, oldest first
+              print(id, tag)
           EOF
-          while read -r tag <&3; do
-            if gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes; then
-              continue
+          : > listed
+          while read -r id tag <&3; do # each tag's commit as listed: a tag is deleted only while it's still there
+            look "git/ref/tags/$tag" tag
+            echo "$id $tag $(< found)" >> listed
+          done 3< old-nightlies
+          while read -r id tag at <&3; do # from its own descriptor: no command in the loop can read the list
+            look "releases/$id" release "$id"
+            if [ "$(< found)" = still ]; then
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$id" > /dev/null || look "releases/$id" deleted
             fi
-            # Skipped if it's already deleted, by hand or by another clean-up. Any other failure stops the step.
-            listed=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName')
-            if grep -qxF "$tag" <<< "$listed"; then
-              echo "::error::The nightly $tag couldn't be deleted."
+            look "releases/tags/$tag" untaken "$id"
+            look "git/ref/tags/$tag" tag
+            if [ "$(< found)" != gone ] && [ "$(< found)" = "$at" ]; then
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" > /dev/null || look "git/ref/tags/$tag" deleted
+            elif [ "$(< found)" != gone ]; then
+              echo "::error::The tag $tag has moved since its nightly was listed, so it isn't deleted."
               exit 1
             fi
-            refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq '.[].ref')
-            if grep -qxF "refs/tags/$tag" <<< "$refs"; then
-              gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" # its release is gone, not its tag
-            fi
-            echo "$tag was already deleted."
-          done 3< old-nightlies
+            echo "Deleted the nightly $tag, with its tag."
+          done 3< listed
