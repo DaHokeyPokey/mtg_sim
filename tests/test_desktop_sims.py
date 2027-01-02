@@ -247,6 +247,44 @@ class ChoicesTest(SimScreens):
         self.choose(tab, theirs=1)
         self.assertEqual(tab.games.value(), 300)
 
+    def test_every_new_test_starts_from_the_settings_and_they_reach_the_engine(self):
+        for key, value in {"sim_games": "300", "goldfish_games": "40", "workers": "3", "batch": "10",
+                           "game_timeout": "0", "java_mem": "4g", "format": "sealed"}.items():
+            self.settings().setValue(key, value)
+        tab = self.open_tab()
+        self.assertEqual((tab.games.value(), tab.workers.value()), (300, 3))
+        tab.workers.setValue(1)  # one test can still differ
+        self.start(tab)
+        args = self.sim.calls[0][2]
+        self.assertEqual((args.games, args.workers, args.batch, args.game_timeout, args.java_mem, args.format),
+                         (300, 1, 10, 0, "4g", "sealed"))
+        self.sim.finish(even(200, 100))
+        self.end()
+        self.settings().setValue("batch", "25")
+        self.choose(tab, "goldfish")
+        self.assertEqual((tab.games.value(), tab.workers.value()), (40, 1))
+        self.start(tab)
+        self.assertEqual(self.sim.calls[1][2].batch, 25)
+
+    def test_the_memory_note_follows_the_java_memory_setting(self):
+        tab = self.open_tab()
+        self.assertEqual(tab.memory.text(), "Each Forge uses about 2 GB of memory.")
+        self.window.page.back_button.click()
+        self.settings().setValue("java_mem", "512m")
+        tab = self.open_tests()
+        self.assertEqual(tab.memory.text(), "Each Forge uses about 512 MB of memory.")
+        tab.games.setValue(123)
+        tab.workers.setValue(5)
+        self.settle()
+        self.window.settings_action.trigger()
+        dialog = app.activeModalWidget()
+        self.assertIsInstance(dialog, desktop_window.SettingsDialog)
+        dialog.tests["java_mem"].setText("4G")
+        dialog.accept()  # OK
+        self.settle()
+        self.assertEqual(tab.memory.text(), "Each Forge uses about 4 GB of memory.")
+        self.assertEqual((tab.games.value(), tab.workers.value()), (123, 5))  # an open tab keeps its own
+
     def test_without_their_decks_there_is_no_full_sim(self):
         self.path = self.built()
         plan = json.loads((self.path / "plan.json").read_text(encoding="utf-8"))
@@ -262,10 +300,10 @@ class ChoicesTest(SimScreens):
         go, real = threading.Event(), sims.look_up
         self.addCleanup(go.set)
 
-        def look_up(path, plan, test, forge, cancel):
+        def look_up(path, plan, test, forge, cancel, games):
             if test.theirs == 1:
                 go.wait(30)
-            return real(path, plan, test, forge, cancel)
+            return real(path, plan, test, forge, cancel, games)
         with mock.patch.object(sims, "look_up", look_up):
             tab.their_deck.setCurrentIndex(1)
             app.processEvents()
@@ -283,7 +321,7 @@ class ChoicesTest(SimScreens):
         tab, cancels = self.open_tab(), []
         tabs = self.window.page.tabs
 
-        def look_up(path, plan, test, forge, cancel):
+        def look_up(path, plan, test, forge, cancel, games):
             cancels.append(cancel)
             cancel.wait(30)
         with mock.patch.object(sims, "look_up", look_up):

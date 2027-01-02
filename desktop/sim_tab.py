@@ -190,11 +190,12 @@ class SimTab(QWidget):
     start = Signal(object, bool)  # the sims.Test to run, and whether to start over
     open_settings = Signal()
 
-    def __init__(self, path, plan, forge, run, last):
-        """plan is the one the page shows, with at least one of my decks. forge returns the saved path of Forge. run is
-        the Run in the window, of any matchup, or None. last is the last run's (sims.Test, error, Run.kept), or None."""
+    def __init__(self, path, plan, forge, options, run, last):
+        """plan is the one the page shows, with at least one of my decks. forge returns the saved path of Forge, and
+        options the Tests settings, as sims.saved_options does. run is the Run in the window, of any matchup, or None.
+        last is the last run's (sims.Test, error, Run.kept), or None."""
         super().__init__()
-        self.path, self.plan, self.forge, self.run = path, plan, forge, run
+        self.path, self.plan, self.forge, self.options, self.run = path, plan, forge, options, run
         self.state = None  # the sims.State of the chosen test, once it was read
         self.typed = False  # whether the fields have this test's number of games, and not one that is still to be read
         self.reading = None  # the Task that reads it. Setting its cancel stops it.
@@ -245,7 +246,7 @@ class SimTab(QWidget):
         for decks in (self.my_deck, self.their_deck):  # a long name mustn't make the panel wider
             decks.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.games = QSpinBox(minimum=1, maximum=sims.MAX_GAMES, buttonSymbols=QSpinBox.ButtonSymbols.NoButtons)
-        self.workers = QSpinBox(minimum=1, maximum=64, value=2, buttonSymbols=QSpinBox.ButtonSymbols.NoButtons)
+        self.workers = QSpinBox(minimum=1, maximum=sims.MAX_WORKERS, buttonSymbols=QSpinBox.ButtonSymbols.NoButtons)
         self.new_match = look.CheckBox("New match for every game")
         form.addWidget(self.row("My deck", self.my_deck))
         self.sim_only = self.row("Their deck", self.their_deck)
@@ -254,7 +255,8 @@ class SimTab(QWidget):
         pair.setContentsMargins(0, 0, 0, 0)
         pair.addWidget(self.row("Games", self.games))
         pair.addWidget(self.row("Forge at once", self.workers))
-        self.forge_only = column(numbers, look.plain_label("Each Forge uses about 2 GB of memory.", "small"), spacing=8)
+        self.memory = look.plain_label("", "small")
+        self.forge_only = column(numbers, self.memory, spacing=8)
         about = look.plain_label("Splits play and draw more evenly. Each game then waits about 15 seconds for Forge to "
                                  "start.", "small")
         about.setIndent(32)
@@ -271,7 +273,8 @@ class SimTab(QWidget):
         self.setup.setWidget(content)
 
         likely = max(range(len(theirs)), key=lambda i: theirs[i]["likelihood"], default=-1)
-        self.choose(test or sims.Test("sim" if theirs else "goldfish", 0, likely))
+        self.choose(test or sims.Test("sim" if theirs else "goldfish", 0, likely, workers=self.options()["workers"]))
+        self.show_memory(self.chosen())
         for field in (self.my_deck, self.their_deck):
             field.currentIndexChanged.connect(lambda index: self.another_test())
         for button in self.modes.values():
@@ -296,6 +299,9 @@ class SimTab(QWidget):
         self.workers.setValue(test.workers)
         self.set_games(test)
 
+    def show_memory(self, test):
+        self.memory.setText(f"Each Forge uses about {sims.memory(test.java_mem)} of memory.")
+
     def set_games(self, test):
         with QSignalBlocker(self.games), QSignalBlocker(self.new_match):  # nothing new to look up
             self.games.setValue(test.games)
@@ -305,10 +311,11 @@ class SimTab(QWidget):
         return next(mode for mode, button in self.modes.items() if button.isChecked())
 
     def chosen(self):
-        """The sims.Test that the fields show."""
-        mode = self.mode()
+        """The sims.Test that the fields show, with the other options from the settings."""
+        mode, options = self.mode(), self.options()
         return sims.Test(mode, self.my_deck.currentIndex(), self.their_deck.currentIndex() if mode == "sim" else 0,
-                         self.games.value(), mode == "goldfish" and self.new_match.isChecked(), self.workers.value())
+                         self.games.value(), mode == "goldfish" and self.new_match.isChecked(), self.workers.value(),
+                         options["batch"], options["game_timeout"], options["java_mem"], options["format"])
 
     def own_run(self):
         """The Run of this matchup, or None."""
@@ -328,6 +335,7 @@ class SimTab(QWidget):
         """Read what is known about the chosen test, on another thread. The right side changes when that is there."""
         self.stop_reading()
         test = self.own_run().test if self.own_run() else self.chosen()
+        self.show_memory(test)  # the settings may have changed
         if test.mode == "draw":
             self.render()
             return
@@ -336,7 +344,8 @@ class SimTab(QWidget):
         self.reading = Task()
         self.reading.cancel = threading.Event()
         self.reading.finished.connect(self.show_read)
-        self.reading.start(sims.look_up, self.path, self.plan, test, self.forge(), self.reading.cancel)
+        self.reading.start(sims.look_up, self.path, self.plan, test, self.forge(), self.reading.cancel,
+                           self.options()[f"{test.mode}_games"])
         self.show_choices()
 
     def stop_reading(self):

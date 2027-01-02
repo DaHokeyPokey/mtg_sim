@@ -1159,6 +1159,71 @@ class DrawSimTest(SimsTest):
         self.assertIn(f"Can't open {self.file}: ", self.refused())
 
 
+class OptionsTest(SimsTest):
+    """The Tests settings: the defaults of every test, with the command line's checks."""
+    DEFAULTS = {"sim_games": 1000, "goldfish_games": 200, "workers": 2, "batch": 50, "game_timeout": 300,
+                "java_mem": "2g", "format": "constructed"}
+
+    def test_the_defaults_are_the_command_lines(self):
+        self.assertEqual(sims.saved_options(lambda key, default: default), self.DEFAULTS)
+        args = sealed_sim.parser().parse_args(["sim", "--forge=forge.jar"])
+        self.assertEqual({key: getattr(args, key) for key in ("workers", "batch", "game_timeout", "java_mem", "format")},
+                         {key: self.DEFAULTS[key] for key in ("workers", "batch", "game_timeout", "java_mem", "format")})
+        self.assertEqual(Test("sim", 0)[5:], (2, 50, 300, "2g", "constructed"))
+
+    def test_a_value_is_checked_as_the_command_line_checks_it(self):
+        for key, text, value in (("sim_games", " 100000 ", 100_000), ("goldfish_games", "1", 1), ("workers", "64", 64),
+                                 ("batch", "7", 7), ("batch", "1000000", 1_000_000), ("game_timeout", "0", 0),
+                                 ("java_mem", "512M", "512M"), ("java_mem", " 4g ", "4g"), ("format", "sealed", "sealed")):
+            with self.subTest(key=key, text=text):
+                self.assertEqual(sims.option(key, text), value)
+        for key, text, rule in (("sim_games", "0", "a whole number from 1 to 100,000"),
+                                ("sim_games", "100001", "a whole number from 1 to 100,000"),
+                                ("goldfish_games", "many", "a whole number from 1 to 100,000"),
+                                ("workers", "65", "a whole number from 1 to 64"),
+                                ("batch", "0", "a whole number, 1 or more"), ("batch", "2.5", "a whole number, 1 or more"),
+                                ("game_timeout", "-1", "a whole number of seconds, 0 for none"),
+                                ("game_timeout", "", "a whole number of seconds, 0 for none"),
+                                ("java_mem", "2", "a number with k, m or g after it, like 2g"),
+                                ("java_mem", "2gb", "a number with k, m or g after it, like 2g"),
+                                ("java_mem", "0g", "a number with k, m or g after it, like 2g"),
+                                ("java_mem", "2g -Dx=1", "a number with k, m or g after it, like 2g"),
+                                ("format", "draft", "constructed or sealed"), ("format", "", "constructed or sealed")):
+            with self.subTest(key=key, text=text):
+                with self.assertRaises(ValueError) as cm:
+                    sims.option(key, text)
+                self.assertEqual(str(cm.exception), rule)
+
+    def test_java_memory_reads_in_plain_units(self):
+        for java_mem, text in (("2g", "2 GB"), ("512m", "512 MB"), ("4G", "4 GB"), ("64k", "64 KB")):
+            with self.subTest(java_mem):
+                self.assertEqual(sims.memory(java_mem), text)
+
+    def test_a_missing_or_bad_saved_value_is_the_default(self):
+        saved = {"batch": "7", "workers": "lots", "java_mem": ["2g", "x"], "format": "sealed", "game_timeout": 0,
+                 "sim_games": None}
+        self.assertEqual(sims.saved_options(lambda key, default: saved.get(key, default)),
+                         self.DEFAULTS | {"batch": 7, "format": "sealed", "game_timeout": 0})
+
+    def test_the_options_reach_forge_as_the_command_line_passes_them(self):
+        test = Test("sim", 0, 0, 5, False, 1, batch=2, game_timeout=0, java_mem="3g", format="sealed")
+        self.assertEqual(sims.engine_call(self.path, self.plan, test, str(self.forge))[2],
+                         sealed_sim.parser().parse_args(["sim", f"--forge={self.forge}", f"--out={self.path}",
+                                                         "--games=5", "--workers=1", "--batch=2", "--game-timeout=0",
+                                                         "--java-mem=3g", "--format=sealed"]))
+        self.forge = self.dir / "forge.jar"
+        self.forge.write_text("", encoding="utf-8")
+        with mock.patch.object(sims.shutil, "which", return_value="java"):
+            self.assertTrue(self.run_test(test))
+        self.assertEqual([proc.cmd[:2] for proc in self.launches], [["java", "-Xmx3g"]] * 4)  # the test game and 3
+        self.assertEqual([forge_games(proc.cmd) for proc in self.launches], [1, 2, 2, 1])
+        for proc in self.launches:
+            self.assertEqual(proc.cmd[proc.cmd.index("-f") + 1], "sealed")
+            self.assertNotIn("-c", proc.cmd)  # 0: no time limit
+        self.assertEqual(sims.engine_call(self.path, self.plan, test._replace(mode="goldfish", new_match=True),
+                                          str(self.forge))[2].batch, 1)
+
+
 class TimeTextTest(unittest.TestCase):
     def test_the_time_left_reads_like_the_design(self):
         for seconds, text in ((1, "less than a minute left"), (45, "about 1 minute left"), (60, "about 1 minute left"),
