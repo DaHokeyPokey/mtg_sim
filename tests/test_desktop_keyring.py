@@ -190,13 +190,13 @@ class ArgumentTypesTest(unittest.TestCase):
     """The D-Bus type of each argument, as the Secret Service's methods take them."""
 
     def test_a_value_the_app_writes_into_an_argument_has_its_own_d_bus_type(self):
-        # What the app's dbus() writes into a QDBusArgument with <<, one value at a time, outside any container. It
-        # runs first (by name), so that if a write goes wrong this says which one, before a wrong type inside a{ss}
-        # can stop the process: libdbus aborts on that.
+        # Each value as the app's dbus() writes it, with append(), one at a time and outside any container. It runs
+        # first (by name), so that if a write goes wrong this says which one, before a wrong type inside a{ss} can
+        # stop the process: libdbus aborts on that.
         for value, kind in ("text/plain", "s"), (QtDBus.QDBusObjectPath("/s"), "o"), (QtCore.QByteArray(b"k"), "ay"):
             with self.subTest(kind=kind):
                 argument = QtDBus.QDBusArgument()
-                argument << value
+                linux.append(argument, value)
                 self.assertEqual(argument.currentSignature(), kind)
 
     def test_each_argument_has_the_type_the_secret_service_takes(self):

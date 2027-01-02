@@ -184,6 +184,11 @@ if sys.platform == "win32":
 
     store = CredentialManager()
 elif QtDBus:
+    def append(argument, value):
+        """Write value into argument as its own D-Bus type: a str as s, a QDBusObjectPath as o, a QByteArray as ay.
+        Not with <<: PySide6 writes a str there as a list of strings, and a QByteArray as a list of Python objects."""
+        argument.appendVariant(value)
+
     def dbus(kind, value):
         """value as the D-Bus type kind, for SessionBus.TYPES. A str (s) and a bool (b) go as they are."""
         argument = QtDBus.QDBusArgument()
@@ -197,14 +202,14 @@ elif QtDBus:
             paths = [QtDBus.QDBusObjectPath(path) for path in value]  # making one registers the type for beginArray
             argument.beginArray(QtCore.QMetaType.fromName(b"QDBusObjectPath"))
             for path in paths:
-                argument << path
+                append(argument, path)
             argument.endArray()
         elif kind == "a{ss}":
             argument.beginMap(QtCore.QMetaType.Type.QString, QtCore.QMetaType.Type.QString)
             for name, text in value.items():
                 argument.beginMapEntry()
-                argument << name
-                argument << text
+                append(argument, name)
+                append(argument, text)
                 argument.endMapEntry()
             argument.endMap()
         elif kind == "(oayays)":
@@ -212,7 +217,7 @@ elif QtDBus:
             argument.beginStructure()
             for item in (QtDBus.QDBusObjectPath(session), QtCore.QByteArray(parameters), QtCore.QByteArray(secret),
                          content_type):  # QByteArray, since Qt can't send Python's bytes
-                argument << item
+                append(argument, item)
             argument.endStructure()
         else:
             return value
