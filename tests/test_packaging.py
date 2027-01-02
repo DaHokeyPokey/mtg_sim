@@ -1222,16 +1222,22 @@ class ReadmeTest(unittest.TestCase):
     def test_the_install_sections_say_to_enter_the_key_in_settings_and_that_the_environments_wins(self):
         for title, kept in (("Install on Windows", "The app keeps it in Credential Manager, for your user account on "
                                                    "this PC, and gives it only to its requests to Claude."),
-                            ("Install on Ubuntu", "The app can't save it on Ubuntu yet, so it uses it only until you "
-                                                  "close the app.")):
+                            ("Install on Ubuntu", "The app keeps it in your keyring (the Secret Service), which asks "
+                                                  "once to be unlocked if it's locked, and gives it only to its "
+                                                  "requests to Claude. If the keyring can't be reached, the app uses "
+                                                  "the key only until you close it.")):
             install = heading(self.readme, title)
             self.assertIn(f"Enter your API key in **File > Settings**. {kept} A key in `ANTHROPIC_API_KEY` still "
                           "works, and wins over the one in Settings.", install, title)
         settings = next(line for line in self.readme.splitlines() if line.startswith("**File > Settings**"))
-        for words in ("**Save key**", "**Remove key**", "never shown", "Credential Manager", "never in these settings",
+        for words in ("**Save key**", "**Remove key**", "never shown", "Credential Manager",
+                      "on Ubuntu in your keyring (the Secret Service)", "never in these settings",
+                      "A locked keyring asks once to be unlocked.",
+                      "If the keyring can't be reached, or on other systems, the app uses the key only until you close",
                       "Forge and the update installer never get"):
             self.assertIn(words, settings)
-        self.assertNotIn("never saves it", settings)
+        for words in "never saves it", "can't save it yet":
+            self.assertNotIn(words, settings)
 
     def test_the_windows_upgrade_offers_to_close_the_app_as_the_restart_manager_does(self):
         [upgrade] = [line for line in heading(self.readme, "Install on Windows").splitlines() if line.startswith("- **Upgrade**")]
