@@ -2,7 +2,8 @@
 
 With --self-test, the check of the built app, it opens the main window on throwaway settings, closes it after a second
 and ends with code 0, or with 1 if the fonts don't load, the icon can't be drawn, or the app's version can't be read or
-isn't X.Y.Z. It needs no API key, Forge or network. Run it with QT_QPA_PLATFORM=offscreen so no window shows."""
+isn't X.Y.Z or a nightly build's X.Y.Z.N. It needs no API key, Forge or network. Run it with QT_QPA_PLATFORM=offscreen
+so no window shows."""
 import sys
 import tempfile
 from pathlib import Path
@@ -28,7 +29,7 @@ if __name__ == "__main__":
             updates.app_version()
         except (OSError, LookupError, TypeError, ValueError):  # missing, no [project].version, or not TOML
             sys.exit(f"The app's version couldn't be read from {updates.PYPROJECT}.")
-        except updates.SimError as err:  # not X.Y.Z
+        except updates.SimError as err:  # not X.Y.Z or X.Y.Z.N
             sys.exit(str(err))
         with tempfile.TemporaryDirectory() as folder:  # throwaway settings: the user's are never read or written
             window = MainWindow(lambda: QSettings(str(Path(folder) / "settings.ini"), QSettings.Format.IniFormat))

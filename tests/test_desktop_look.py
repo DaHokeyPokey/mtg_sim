@@ -474,7 +474,7 @@ class LookTest(unittest.TestCase):
     def test_tab_moves_through_the_dialog_in_reading_order(self):
         dialog = self.open_dialog()
         expected = [dialog.forge_jar, dialog.forge_jar_browse, dialog.matchup_folder, dialog.matchup_folder_browse,
-                    dialog.model, dialog.new_key, dialog.save_key, dialog.remove_key,
+                    dialog.model, dialog.new_key, dialog.save_key, dialog.remove_key, dialog.nightly,
                     *dialog.findChild(QDialogButtonBox).buttons()]
         dialog.forge_jar.setFocus()
         visited = []

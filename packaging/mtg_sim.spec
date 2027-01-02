@@ -46,7 +46,7 @@ if sys.platform == "win32":  # the icon of the .exe, its Start menu entry and it
     # the version in the .exe's properties
     from PyInstaller.utils.win32.versioninfo import (FixedFileInfo, StringFileInfo, StringStruct, StringTable,
                                                       VarFileInfo, VarStruct, VSVersionInfo)
-    numbers = (*map(int, VERSION.split(".")), 0)  # semver, so 0.1.0 is 0.1.0.0
+    numbers = (*map(int, VERSION.split(".")), 0)[:4]  # 0.1.0 is 0.1.0.0, and a nightly's 0.1.0.7 stays as it is
     version_info = VSVersionInfo(
         ffi=FixedFileInfo(filevers=numbers, prodvers=numbers),
         kids=[StringFileInfo([StringTable("040904B0", [StringStruct("FileDescription", "Sealed deck sim"),
