@@ -24,6 +24,7 @@ PINNED = re.compile(rf"uses: [\w.-]+/[\w.-]+{PIN}$", re.M)
 # release.yml's release job: its steps after SHA256SUMS
 RESERVE = "Make the tag at this commit, unless an earlier try of this run made it"
 PUBLISH = "Publish the release, with the installer, the .deb and SHA256SUMS"
+LATEST = "Make the highest release the latest, whatever order runs end in"
 CLEAN_UP = "Keep the newest 10 nightlies, and delete the older ones with their tags"
 
 
@@ -527,12 +528,24 @@ class ReleaseWorkflowTest(unittest.TestCase):
         steps = re.split(r"\n      - ", self.jobs["check"])
         self.assertLess(steps.index(self.step("check", "The version to release")), steps.index(step))
 
-    def test_the_release_job_makes_its_tag_then_publishes_then_cleans_up(self):
+    def test_the_release_job_makes_its_tag_then_publishes_then_sets_the_latest_or_cleans_up(self):
         # ReleaseStepsInBashTest runs these steps; here, their order in the job
-        names = ["Make SHA256SUMS of the installer and the .deb, for the app's Check for updates", RESERVE, PUBLISH, CLEAN_UP]
+        names = ["Make SHA256SUMS of the installer and the .deb, for the app's Check for updates", RESERVE, PUBLISH, LATEST,
+                 CLEAN_UP]
         steps = re.split(r"\n      - ", self.jobs["release"])
-        self.assertEqual([steps.index(self.step("release", name)) for name in names], list(range(len(steps) - 4, len(steps))))
+        self.assertEqual([steps.index(self.step("release", name)) for name in names],
+                         list(range(len(steps) - len(names), len(steps))))
         self.assertEqual(self.workflow.count("git ls-remote --exit-code"), 1)  # the check job's, before anything is built
+
+    def test_only_mains_own_step_makes_a_release_the_latest(self):
+        # each release is published not as the latest, then main's step makes the highest one the latest: a run that
+        # ends after a newer one's, or a re-run, can't make an older release the latest
+        step = self.step("release", LATEST)
+        self.assertTrue(step.startswith(f"name: {LATEST}\n        if: github.ref_name == 'main'\n"), step)
+        self.assertIn('gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$(< found)" -f make_latest=true', step)
+        self.assertEqual(self.workflow.count("make_latest=true"), 1)
+        self.assertEqual(self.workflow.count("make_latest"), 2)  # and the publish's make_latest=false
+        self.assertNotIn("--latest", self.workflow)  # the check job's, before anything is built
 
     def test_the_release_attaches_sha256sums_of_the_installer_and_the_deb_it_attaches(self):
         # sha256sum run in each file's folder, so each line has the bare name of the file as attached
@@ -551,7 +564,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
                                        '--draft "${nightly[@]}" --generate-notes --title "$TAG" '
                                        '"installer/mtg-sim-${TAG#v}-setup.exe" "deb/mtg-sim_${TAG#v}_amd64.deb" SHA256SUMS\n',
                         'gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false '
-                        '-f "make_latest=$latest"')
+                        '-f make_latest=false')
         self.assertEqual(self.workflow.count("gh release create"), 1)
         self.assertNotIn("--target", self.workflow)  # it would only apply to a tag gh made itself
 
@@ -566,18 +579,25 @@ class ReleaseWorkflowTest(unittest.TestCase):
         # as numbers: v0.1.0.10 is newer than v0.1.0.9, and every 0.1.1.N newer than every 0.1.0.N
         tags = [*(f"v0.1.0.{n}" for n in range(2, 12)), "v0.1.1.12", "v0.1.1.13"]
         listed = [github_release(900 - n, tag) for n, tag in enumerate(tags)]  # the IDs don't follow the versions
-        oldest = [("900", "v0.1.0.2"), ("899", "v0.1.0.3")]
+        oldest = [("900", "v0.1.0.2", "published"), ("899", "v0.1.0.3", "published")]
         self.assertEqual(self.old_nightlies(*listed[::-1]), oldest)
         self.assertEqual(self.old_nightlies(*listed), oldest)  # whatever the list's order
         self.assertEqual(self.old_nightlies(*listed[:10]), [])
         self.assertEqual(self.old_nightlies(), [])
+        # Drafts: an older one is picked, in case its tag was deleted by a clean-up that then failed (the clean-up
+        # leaves it if its tag is there), and none counts as one of the 10
+        underway, left = github_release(1, "v0.1.1.14", draft=True), github_release(2, "v0.1.0.1", draft=True)
+        self.assertEqual(self.old_nightlies(underway, left, *listed), [("2", "v0.1.0.1", "draft"), *oldest])
+        self.assertEqual(self.old_nightlies(underway, left, *listed[:10]), [("2", "v0.1.0.1", "draft")])
+        self.assertEqual(self.old_nightlies(underway, left, *listed[:9]), [])
 
-    def test_the_clean_up_never_deletes_a_release_a_draft_or_a_pre_release_not_named_like_a_nightly(self):
+    def test_the_clean_up_never_picks_a_release_or_a_pre_release_not_named_like_a_nightly_or_not_made_by_the_workflow(self):
         kept = [github_release(1, "v0.0.1", prerelease=False), github_release(2, "v0.0.1.1", prerelease=False),
                 github_release(3, "v0.0.2"), github_release(4, "v0.0.2.1.1"), github_release(5, "nightly"),
-                github_release(6, "v0.0.٣.1"), github_release(7, "0.0.3.1"), github_release(8, "v0.0.0.1", draft=True)]
+                github_release(6, "v0.0.٣.1"), github_release(7, "0.0.3.1"), github_release(8, "v0.0.0.1", author="someone"),
+                github_release(9, "v0.0.0.2", draft=True, author="someone")]
         nightlies = [github_release(100 + n, f"v0.1.0.{n}") for n in range(1, 12)]
-        self.assertEqual(self.old_nightlies(*kept, *nightlies), [("101", "v0.1.0.1")])
+        self.assertEqual(self.old_nightlies(*kept, *nightlies), [("101", "v0.1.0.1", "published")])
 
     def test_the_clean_up_is_the_release_jobs_last_step_only_for_nightly_and_deletes_by_id(self):
         # ReleaseStepsInBashTest runs it; here, that it runs only after the nightly is published
@@ -762,9 +782,16 @@ class ReleaseStepsInBashTest(unittest.TestCase):
         return self.gh("release", "create", tag, "--repo", self.REPO, "--verify-tag", "--draft", *nightly,
                        "--generate-notes", "--title", tag, f"installer/{exe}", f"deb/{deb}", sums, ended=ended)
 
-    def publish(self, id, latest):
+    def publish(self, id):
         return self.gh("api", "--method", "PATCH", f"repos/{self.REPO}/releases/{id}", "-F", "draft=false",
-                       "-f", f"make_latest={latest}")
+                       "-f", "make_latest=false")
+
+    def make_latest(self, id):
+        return self.gh("api", "--method", "PATCH", f"repos/{self.REPO}/releases/{id}", "-f", "make_latest=true")
+
+    def latest_is(self, release):
+        """GitHub's answer to which release is the latest: release, or None for none yet."""
+        return self.get("releases/latest", 404) if release is None else self.get("releases/latest", 200, release)
 
     def delete(self, path, ended=0):
         return self.gh("api", "--method", "DELETE", f"repos/{self.REPO}/{path}", ended=ended)
@@ -782,10 +809,11 @@ class ReleaseStepsInBashTest(unittest.TestCase):
         return [github_release(200 + n, f"v0.1.0.{n}") for n in range(1, count + 1)]
 
     def cleaned(self, nightly):
-        """The clean-up's calls for a nightly it deletes, once it has listed its tag at sha(ID)."""
+        """The clean-up's calls for a nightly it deletes, once it has listed its tag at sha(ID): its tag first, so a
+        re-run still finds a release whose own delete failed."""
         id, tag = nightly["id"], nightly["tag_name"]
-        return [self.get(f"releases/{id}", 200, nightly), self.delete(f"releases/{id}"),
-                self.get(f"releases/tags/{tag}", 404), self.ref(tag, sha(id)), self.delete(f"git/refs/tags/{tag}")]
+        return [self.get(f"releases/{id}", 200, nightly), self.ref(tag, sha(id)), self.delete(f"git/refs/tags/{tag}"),
+                self.delete(f"releases/{id}")]
 
     @staticmethod
     def asked(answers):
@@ -804,19 +832,76 @@ class ReleaseStepsInBashTest(unittest.TestCase):
         tag = "v0.2.0.7"
         older = [github_release(40 + n, f"v0.2.0.{n}") for n in range(1, 7)]
         answers = [self.make_tag(tag), self.listing(*older), self.create(tag), self.listing(self.draft(55, tag), *older),
-                   self.tag_at(tag, self.SHA), self.publish(55, "false"),
+                   self.tag_at(tag, self.SHA), self.publish(55),
                    self.listing(github_release(55, tag, files=self.files(tag)), *older)]  # 7 nightlies: none deleted
         ended, printed, calls = self.run_steps("nightly", tag, answers, RESERVE, PUBLISH, CLEAN_UP)
         self.assertEqual(ended, 0, printed)
         self.assertEqual(calls, self.asked(answers))
 
-    def test_main_makes_its_tag_and_publishes_its_draft_as_the_latest_release(self):
+    def test_main_makes_its_tag_publishes_its_draft_then_makes_it_the_latest_release(self):
         tag = "v0.2.0"
-        answers = [self.make_tag(tag), self.listing(github_release(30, "v0.1.0", prerelease=False)), self.create(tag),
-                   self.listing(self.draft(60, tag)), self.tag_at(tag, self.SHA), self.publish(60, "true")]
-        ended, printed, calls = self.run_steps("main", tag, answers, RESERVE, PUBLISH)
+        old, mine = github_release(30, "v0.1.0", prerelease=False), github_release(60, tag, prerelease=False)
+        published = [self.make_tag(tag), self.listing(old), self.create(tag), self.listing(self.draft(60, tag), old),
+                     self.tag_at(tag, self.SHA), self.publish(60)]  # not as the latest, whatever the order runs end in
+        with self.subTest("after another release"):
+            answers = [*published, self.listing(mine, old), self.latest_is(old), self.make_latest(60),
+                       self.listing(mine, old), self.latest_is(mine)]
+            ended, printed, calls = self.run_steps("main", tag, answers, RESERVE, PUBLISH, LATEST)
+            self.assertEqual(ended, 0, printed)
+            self.assertEqual(calls, self.asked(answers))
+        with self.subTest("as the first release"):
+            answers = [*published, self.listing(mine), self.latest_is(None), self.make_latest(60), self.listing(mine),
+                       self.latest_is(mine)]
+            ended, printed, calls = self.run_steps("main", tag, answers, RESERVE, PUBLISH, LATEST)
+            self.assertEqual(ended, 0, printed)
+            self.assertEqual(calls, self.asked(answers))
+
+    def test_an_older_release_published_after_a_newer_one_never_becomes_the_latest(self):
+        tag = "v0.2.0"
+        mine, newer = github_release(60, tag, prerelease=False), github_release(70, "v0.2.1", prerelease=False)
+        # a re-run, after v0.2.1 was published
+        answers = [self.make_tag(tag, ended=1), self.tag_at(tag, self.SHA), self.listing(newer), self.create(tag),
+                   self.listing(self.draft(60, tag), newer), self.tag_at(tag, self.SHA), self.publish(60),
+                   self.listing(mine, newer), self.latest_is(newer)]
+        ended, printed, calls = self.run_steps("main", tag, answers, RESERVE, PUBLISH, LATEST)
         self.assertEqual(ended, 0, printed)
         self.assertEqual(calls, self.asked(answers))
+        self.assertFalse([call for call in calls if "make_latest=true" in call])
+
+    def test_a_run_that_overlaps_another_leaves_the_highest_release_the_latest(self):
+        old, mine = github_release(30, "v0.1.0", prerelease=False), github_release(60, "v0.2.0", prerelease=False)
+        newer = github_release(70, "v0.2.1", prerelease=False)
+        with self.subTest("seen only on the second look"):  # published after this run's first look
+            answers = [self.listing(mine, old), self.latest_is(old), self.make_latest(60),
+                       self.listing(newer, mine, old), self.latest_is(mine), self.make_latest(70),
+                       self.listing(newer, mine, old), self.latest_is(newer)]
+            ended, printed, calls = self.run_steps("main", "v0.2.0", answers, LATEST)
+            self.assertEqual(ended, 0, printed)
+            self.assertEqual(calls, self.asked(answers))
+        with self.subTest("never settling"):
+            answers = [*[self.listing(mine, old), self.latest_is(old), self.make_latest(60)] * 3, self.listing(mine, old),
+                       self.latest_is(old)]
+            ended, printed, calls = self.run_steps("main", "v0.2.0", answers, LATEST)
+            self.assertEqual(ended, 1)
+            self.assertIn("::error::The latest release still isn't the highest one after 3 changes, so this step stops.\n",
+                          printed)
+            self.assertEqual(calls, self.asked(answers))
+
+    def test_a_look_up_that_fails_leaves_the_latest_release_as_it_is(self):
+        mine = github_release(60, "v0.2.0", prerelease=False)
+        cases = {"the list of releases": [self.listing(ended=1)],
+                 "a list that isn't one": [self.gh("api", f"repos/{self.REPO}/releases?per_page=100",
+                                                   printed='{"message": "Moved"}'), self.latest_is(mine)],
+                 "the latest release": [self.listing(mine), self.get("releases/latest", 500)],
+                 "no answer at all": [self.listing(mine), self.unanswered("releases/latest")],
+                 "no release to make the latest": [self.listing(), self.latest_is(None)]}
+        for what, answers in cases.items():
+            with self.subTest(what):
+                ended, printed, calls = self.run_steps("main", "v0.2.0", answers, LATEST)
+                self.assertEqual(ended, 1, printed)
+                self.assertEqual((calls, self.writes(calls)), (self.asked(answers), []))
+                if what != "the list of releases":  # gh says why itself
+                    self.assertIn("::error::", printed)
 
     def test_a_tag_another_commit_takes_after_the_check_gets_nothing_published_under_it(self):
         tag = "v0.2.0.7"
@@ -853,7 +938,7 @@ class ReleaseStepsInBashTest(unittest.TestCase):
         published = github_release(42, tag, files=(exe, deb, sums))
         answers = [self.make_tag(tag, ended=1), self.tag_at(tag, self.SHA), self.listing(leftover),
                    self.delete("releases/41"), self.create(tag), self.listing(self.draft(42, tag)),
-                   self.tag_at(tag, self.SHA), self.publish(42, "false"), self.listing(published)]
+                   self.tag_at(tag, self.SHA), self.publish(42), self.listing(published)]
         ended, printed, calls = self.run_steps("nightly", tag, answers, RESERVE, PUBLISH, CLEAN_UP)
         self.assertEqual(ended, 0, printed)
         self.assertIn(f"{tag} is at this commit already, from an earlier try of this run: going on from there.", printed)
@@ -894,14 +979,13 @@ class ReleaseStepsInBashTest(unittest.TestCase):
         self.assertEqual(ended, 0, printed)
         self.assertEqual(calls, self.asked(answers))
         self.assertEqual(self.deletes(calls), [path for n in (1, 2, 3)
-                                               for path in (f"releases/20{n}", f"git/refs/tags/v0.1.0.{n}")])
+                                               for path in (f"git/refs/tags/v0.1.0.{n}", f"releases/20{n}")])
 
-    def test_a_nightly_changed_or_replaced_since_the_listing_is_not_deleted(self):
+    def test_a_nightly_changed_since_the_listing_is_not_deleted(self):
         nightlies = self.nightlies(11)
         listed = [self.listing(*nightlies), self.ref("v0.1.0.1", sha(201))]
-        changes = {"made a release": {"prerelease": False}, "made a draft": {"draft": True},
-                   "moved to another tag": {"tag_name": "v0.1.0.1-old"},
-                   "moved to another commit": {"target_commitish": self.OTHER}}
+        changes = {"made a release": {"prerelease": False}, "moved to another tag": {"tag_name": "v0.1.0.1-old"},
+                   "moved to another commit": {"target_commitish": self.OTHER}, "made by someone": {"author": {"login": "someone"}}}
         for what, change in changes.items():
             with self.subTest(what):
                 answers = [*listed, self.get("releases/201", 200, {**nightlies[0], **change})]
@@ -910,49 +994,91 @@ class ReleaseStepsInBashTest(unittest.TestCase):
                 self.assertIn("::error::The nightly v0.1.0.1 changed after it was listed, so it isn't deleted.\n",
                               printed)
                 self.assertEqual((calls, self.writes(calls)), (self.asked(answers), []))
-        with self.subTest("replaced by another release of its tag"):
-            answers = [*listed, self.get("releases/201", 404),
-                       self.get("releases/tags/v0.1.0.1", 200, github_release(999, "v0.1.0.1", prerelease=False))]
+        with self.subTest("made a draft with its tag still there"):
+            answers = [*listed, self.get("releases/201", 200, {**nightlies[0], "draft": True}), self.ref("v0.1.0.1", sha(201))]
             ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
             self.assertEqual(ended, 1)
-            self.assertIn("::error::Another release has taken the tag v0.1.0.1, so it isn't deleted.\n", printed)
-            self.assertEqual((calls, self.writes(calls)), (self.asked(answers), []))
-
-    def test_a_nightly_already_deleted_has_its_tag_deleted_only_while_it_is_where_it_was(self):
-        gone = [self.listing(*self.nightlies(11)), self.ref("v0.1.0.1", sha(201)), self.get("releases/201", 404),
-                self.get("releases/tags/v0.1.0.1", 404)]
-        with self.subTest("its tag where it was"):
-            answers = [*gone, self.ref("v0.1.0.1", sha(201)), self.delete("git/refs/tags/v0.1.0.1")]
-            ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
-            self.assertEqual(ended, 0, printed)
-            self.assertEqual(calls, self.asked(answers))
-            self.assertEqual(self.deletes(calls), ["git/refs/tags/v0.1.0.1"])
-        with self.subTest("its tag deleted too"):
-            answers = [*gone, self.get("git/ref/tags/v0.1.0.1", 404)]
-            ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
-            self.assertEqual(ended, 0, printed)
+            self.assertIn("::error::The nightly v0.1.0.1 was made a draft with its tag still there, so it isn't deleted.\n",
+                          printed)
             self.assertEqual((calls, self.writes(calls)), (self.asked(answers), []))
         with self.subTest("its tag moved"):
-            answers = [*gone, self.ref("v0.1.0.1", self.OTHER)]
+            answers = [*listed, self.get("releases/201", 200, nightlies[0]), self.ref("v0.1.0.1", self.OTHER)]
             ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
             self.assertEqual(ended, 1)
             self.assertIn("::error::The tag v0.1.0.1 has moved since its nightly was listed, so it isn't deleted.\n",
                           printed)
             self.assertEqual((calls, self.writes(calls)), (self.asked(answers), []))
 
+    def test_a_nightly_already_deleted_is_skipped_and_its_tag_never_deleted_without_it(self):
+        answers = [self.listing(*self.nightlies(11)), self.ref("v0.1.0.1", sha(201)), self.get("releases/201", 404)]
+        ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
+        self.assertEqual(ended, 0, printed)
+        self.assertEqual((calls, self.writes(calls)), (self.asked(answers), []))
+        self.assertIn("The nightly v0.1.0.1 is already deleted.", printed)
+
+    def test_a_re_run_finishes_a_clean_up_that_failed_partway(self):
+        nightlies, oldest = self.nightlies(11), self.nightlies(1)[0]
+        with self.subTest("its tag deleted and its release not"):
+            answers = [self.listing(*nightlies), self.ref("v0.1.0.1", sha(201)), self.get("releases/201", 200, oldest),
+                       self.ref("v0.1.0.1", sha(201)), self.delete("git/refs/tags/v0.1.0.1"),
+                       self.delete("releases/201", ended=1), self.get("releases/201", 200, oldest)]
+            ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
+            self.assertEqual(ended, 1)
+            self.assertEqual(calls, self.asked(answers))
+            # its re-run lists 10 other nightlies and that one, without its tag: published still, or made a draft
+            for left in oldest, {**oldest, "draft": True}:
+                with self.subTest(draft=left["draft"]):
+                    answers = [self.listing(*nightlies[1:], left), self.get("git/ref/tags/v0.1.0.1", 404),
+                               self.get("releases/201", 200, left), self.get("git/ref/tags/v0.1.0.1", 404),
+                               self.delete("releases/201")]
+                    ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
+                    self.assertEqual(ended, 0, printed)
+                    self.assertEqual(calls, self.asked(answers))
+                    self.assertEqual(self.deletes(calls), ["releases/201"])  # by ID, and no tag deleted
+        with self.subTest("its tag not deleted"):
+            answers = [self.listing(*nightlies), self.ref("v0.1.0.1", sha(201)), self.get("releases/201", 200, oldest),
+                       self.ref("v0.1.0.1", sha(201)), self.delete("git/refs/tags/v0.1.0.1", ended=1),
+                       self.ref("v0.1.0.1", sha(201))]
+            ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
+            self.assertEqual(ended, 1)
+            self.assertIn("::error::A delete failed, and what it deletes is still there.\n", printed)
+            self.assertEqual(calls, self.asked(answers))  # nothing changed: the re-run deletes both
+            answers = [self.listing(*nightlies), self.ref("v0.1.0.1", sha(201)), *self.cleaned(oldest)]
+            ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
+            self.assertEqual(ended, 0, printed)
+            self.assertEqual(self.deletes(calls), ["git/refs/tags/v0.1.0.1", "releases/201"])
+        with self.subTest("its tag moved before the re-run deletes it"):
+            answers = [self.listing(*nightlies), self.ref("v0.1.0.1", sha(201)), self.get("releases/201", 200, oldest),
+                       self.ref("v0.1.0.1", self.OTHER)]
+            ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
+            self.assertEqual(ended, 1)
+            self.assertIn("::error::The tag v0.1.0.1 has moved since its nightly was listed, so it isn't deleted.\n",
+                          printed)
+            self.assertEqual((calls, self.writes(calls)), (self.asked(answers), []))
+
+    def test_a_nightlys_draft_with_its_tag_is_left_alone(self):
+        nightlies = self.nightlies(11)
+        underway = self.draft(300, "v0.1.0.12")  # its tag made first: the newest, so never picked
+        stuck = github_release(150, "v0.1.0.0", draft=True)  # old, but its tag is there: a publish that never finished
+        answers = [self.listing(underway, *nightlies, stuck), self.ref("v0.1.0.0", sha(150)),
+                   self.ref("v0.1.0.1", sha(201)), *self.cleaned(nightlies[0])]
+        ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
+        self.assertEqual(ended, 0, printed)
+        self.assertEqual(calls, self.asked(answers))
+        self.assertEqual(self.deletes(calls), ["git/refs/tags/v0.1.0.1", "releases/201"])
+
     def test_a_delete_that_fails_is_fine_only_if_another_runs_clean_up_deleted_it_first(self):
         nightly = self.nightlies(11)[0]
         listed = [self.listing(*self.nightlies(11)), self.ref("v0.1.0.1", sha(201)), self.get("releases/201", 200, nightly),
-                  self.delete("releases/201", ended=1)]
+                  self.ref("v0.1.0.1", sha(201)), self.delete("git/refs/tags/v0.1.0.1", ended=1)]
         with self.subTest("deleted by the other run"):
-            answers = [*listed, self.get("releases/201", 404), self.get("releases/tags/v0.1.0.1", 404),
-                       self.ref("v0.1.0.1", sha(201)), self.delete("git/refs/tags/v0.1.0.1", ended=1),
-                       self.get("git/ref/tags/v0.1.0.1", 404)]
+            answers = [*listed, self.get("git/ref/tags/v0.1.0.1", 404), self.delete("releases/201", ended=1),
+                       self.get("releases/201", 404)]
             ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
             self.assertEqual(ended, 0, printed)
             self.assertEqual(calls, self.asked(answers))
         with self.subTest("still there"):
-            answers = [*listed, self.get("releases/201", 200, nightly)]
+            answers = [*listed, self.ref("v0.1.0.1", sha(201))]
             ended, printed, calls = self.run_steps("nightly", "v0.1.0.11", answers, CLEAN_UP)
             self.assertEqual(ended, 1)
             self.assertIn("::error::A delete failed, and what it deletes is still there.\n", printed)
@@ -961,12 +1087,10 @@ class ReleaseStepsInBashTest(unittest.TestCase):
     def test_a_look_up_that_fails_stops_the_clean_up_before_it_deletes_anything(self):
         listing = self.listing(*self.nightlies(11))
         listed = [listing, self.ref("v0.1.0.1", sha(201))]
-        gone = [*listed, self.get("releases/201", 404)]
         cases = {"the list of releases": [self.listing(ended=1)],
                  "the tag, as it's listed": [listing, self.get("git/ref/tags/v0.1.0.1", 500)],
                  "the nightly": [*listed, self.unanswered("releases/201")],
-                 "a release of its tag": [*gone, self.get("releases/tags/v0.1.0.1", 500)],
-                 "the tag, before it's deleted": [*gone, self.get("releases/tags/v0.1.0.1", 404),
+                 "the tag, before it's deleted": [*listed, self.get("releases/201", 200, self.nightlies(1)[0]),
                                                   self.unanswered("git/ref/tags/v0.1.0.1")]}
         for what, answers in cases.items():
             with self.subTest(what):
@@ -1076,7 +1200,8 @@ class ReadmeTest(unittest.TestCase):
                       "Releases are never deleted", "each merge into `main`", "publishes nothing",
                       '"vX.Y.Z is already released; bump the version in pyproject.toml"', "The merge makes the release.",
                       "Every merge gets its own release", "published out of order", "still order by version",
-                      "`0.1.1` < `0.1.1.8`", "doesn't downgrade the app", "a release with a higher X.Y.Z"):
+                      "`0.1.1` < `0.1.1.8`", "doesn't downgrade the app", "a release with a higher X.Y.Z",
+                      "The highest release by version is the latest", "even when an older one is published after it"):
             self.assertIn(words, releases)
         for words in "one at a time", "keeps only the newest", "newer than every nightly":
             self.assertNotIn(words, releases)  # no merge waits for another; a nightly after the bump is newer
@@ -1092,7 +1217,10 @@ class ReadmeTest(unittest.TestCase):
                       "only once every file is uploaded and the tag is still at that commit", "newest 10", "by their IDs",
                       "only if it's still at the commit it was at then", "The release job is the only one that can write",
                       "re-run its failed jobs", "goes on from there", "never public with a file missing",
-                      "**Re-run all jobs** stops at the first check"):
+                      "**Re-run all jobs** stops at the first check", "never as the latest",
+                      "makes the highest release by version the latest", "looks again after each change",
+                      "each after its tag", "never deletes a tag without its nightly",
+                      "A re-run finds a nightly whose tag was deleted"):
             self.assertIn(words, ci)
         for words in "one at a time", "clean-up job", "clean-up at a time":
             self.assertNotIn(words, ci)  # the clean-up is the release job's last step, and no run waits for another

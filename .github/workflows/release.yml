@@ -107,10 +107,8 @@ jobs:
       - name: Publish the release, with the installer, the .deb and SHA256SUMS
         run: | # as a draft first, made public once it has every file and the tag is still at this commit
           nightly=()
-          latest=true
           if [ "$GITHUB_REF_NAME" = nightly ]; then
             nightly=(--prerelease)
-            latest=false # never the latest release, all that Check for updates reads by default
           fi
           # drafts [ready]: lists the releases, then puts in the file found this release's drafts by ID, or "published"
           # if an earlier try of this run published it; with ready, the ID of its one draft, once it has every file
@@ -160,7 +158,55 @@ jobs:
             echo "::error::The tag $TAG isn't at this commit any more, so its release stays a draft."
             exit 1
           fi
-          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false -f "make_latest=$latest" > /dev/null
+          # never as the latest release, all that Check for updates reads by default: main's next step sets that
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false -f make_latest=false > /dev/null
+
+      - name: Make the highest release the latest, whatever order runs end in
+        if: github.ref_name == 'main'
+        run: | # an older release published after a newer one, as by a re-run, mustn't be the one Check for updates finds
+          # highest: lists the releases and asks which is the latest, then puts in the file found "latest" if that's the
+          # highest release by version, else the highest one's ID
+          highest() {
+            gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json
+            gh api --include "repos/$GITHUB_REPOSITORY/releases/latest" > answer || true # read below: a failure has no 200 or 404
+            python3 - <<'EOF'
+          import json, re, sys
+          def stop(message):
+              print(f"::error::{message}")
+              sys.exit(1)
+          with open("answer", encoding="utf-8") as file:
+              lines = file.read().splitlines()  # gh's --include: the HTTP status line, headers, a blank line, the JSON
+          status = lines[0].split()[1] if lines and lines[0].startswith("HTTP/") else "none"
+          if status not in ("200", "404"):  # 404: no release is the latest yet
+              stop(f"GitHub didn't say which release is the latest (status {status}), so it isn't changed.")
+          try:
+              latest = json.loads("\n".join(lines[lines.index("") + 1:]))["id"] if status == "200" else None
+              with open("releases.json", encoding="utf-8") as file:
+                  releases = [(tuple(map(int, release["tag_name"][1:].split("."))), release["id"]) for release in json.load(file)
+                              if not release["draft"] and not release["prerelease"]
+                              and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", release["tag_name"])]
+          except (KeyError, TypeError, ValueError):
+              stop("GitHub's answer isn't what this step expects, so the latest release isn't changed.")
+          if not releases:
+              stop("No release is published, so none can be the latest.")
+          highest = max(releases)[1]
+          with open("found", "w", encoding="utf-8") as file:
+              file.write("latest" if highest == latest else str(highest))
+          EOF
+          }
+          # shortcut: only the newest 100 releases are read; page through them if releases and nightlies ever pass 100
+          highest
+          for try in 1 2 3; do # then again after each change: a run publishing a newer release may have changed it too
+            if [ "$(< found)" = latest ]; then
+              exit 0
+            fi
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$(< found)" -f make_latest=true > /dev/null
+            highest
+          done
+          if [ "$(< found)" != latest ]; then
+            echo "::error::The latest release still isn't the highest one after 3 changes, so this step stops."
+            exit 1
+          fi
 
       - name: Keep the newest 10 nightlies, and delete the older ones with their tags
         if: github.ref_name == 'nightly'
@@ -181,17 +227,16 @@ jobs:
           answer = json.loads("\n".join(lines[lines.index("") + 1:])) if status == "200" else None
           what, *args = sys.argv[1:]
           found = ""
-          if what == "release":  # the nightly with the ID args[0]: still as listed, or gone
+          if what == "release":  # the nightly with the ID args[0]: still as listed, made a draft since, or gone
               with open("releases.json", encoding="utf-8") as file:
                   [listed] = [release for release in json.load(file) if str(release["id"]) == args[0]]
-              if answer and any(answer[key] != listed[key] for key in ("id", "tag_name", "draft", "prerelease", "target_commitish")):
+              def same(release):
+                  return release["id"], release["tag_name"], release["prerelease"], release["target_commitish"], release["author"]["login"]
+              if answer and (same(answer) != same(listed) or listed["draft"] and not answer["draft"]):
                   stop(f"The nightly {listed['tag_name']} changed after it was listed, so it isn't deleted.")
-              found = "still" if answer else "gone"
+              found = "gone" if not answer else "drafted" if answer["draft"] and not listed["draft"] else "still"
           elif what == "tag":  # where the tag is, or gone
               found = f"{answer['object']['type']} {answer['object']['sha']}" if answer else "gone"
-          elif what == "untaken":  # no release of the tag, but the nightly with the ID args[0] just deleted
-              if answer and str(answer["id"]) != args[0]:
-                  stop(f"Another release has taken the tag {answer['tag_name']}, so it isn't deleted.")
           elif answer:  # deleted: gone after a delete that failed, as when another run's clean-up deleted it first
               stop("A delete failed, and what it deletes is still there.")
           with open("found", "w", encoding="utf-8") as file:
@@ -204,29 +249,41 @@ jobs:
           import json, re
           with open("releases.json", encoding="utf-8") as file:
               releases = json.load(file)
-          nightlies = sorted((tuple(map(int, release["tag_name"][1:].split("."))), release["id"], release["tag_name"])
-                             for release in releases if release["prerelease"] and not release["draft"]
-                             and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+", release["tag_name"]))
-          for _, id, tag in nightlies[:-10]:  # all but the newest 10 by version, oldest first
-              print(id, tag)
+          nightlies = sorted(((tuple(map(int, release["tag_name"][1:].split("."))), release) for release in releases
+                              if release["prerelease"] and release["author"]["login"] == "github-actions[bot]"
+                              and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+", release["tag_name"])), key=lambda nightly: nightly[0])
+          kept = [version for version, release in nightlies if not release["draft"]][-10:]  # the newest 10 published
+          for version, release in nightlies:  # older ones, oldest first, drafts too: a clean-up that failed after
+              if len(kept) == 10 and version < kept[0]:  # deleting a tag may leave its release as a draft
+                  print(release["id"], release["tag_name"], "draft" if release["draft"] else "published")
           EOF
           : > listed
-          while read -r id tag <&3; do # each tag's commit as listed: a tag is deleted only while it's still there
+          while read -r id tag kind <&3; do # each tag's commit as listed: a tag is deleted only while it's still there
             look "git/ref/tags/$tag" tag
-            echo "$id $tag $(< found)" >> listed
+            if [ "$kind" = published ] || [ "$(< found)" = gone ]; then # a draft with its tag is a publish not finished
+              echo "$id $tag $(< found)" >> listed
+            fi
           done 3< old-nightlies
           while read -r id tag at <&3; do # from its own descriptor: no command in the loop can read the list
             look "releases/$id" release "$id"
-            if [ "$(< found)" = still ]; then
-              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$id" > /dev/null || look "releases/$id" deleted
+            release=$(< found)
+            if [ "$release" = gone ]; then # and its tag stays: never deleted without its release
+              echo "The nightly $tag is already deleted."
+              continue
             fi
-            look "releases/tags/$tag" untaken "$id"
+            # its tag first, so that a re-run still lists a nightly whose own delete failed
             look "git/ref/tags/$tag" tag
-            if [ "$(< found)" != gone ] && [ "$(< found)" = "$at" ]; then
+            if [ "$(< found)" != gone ]; then # gone: by an earlier try, or with another run's clean-up
+              if [ "$release" = drafted ]; then
+                echo "::error::The nightly $tag was made a draft with its tag still there, so it isn't deleted."
+                exit 1
+              fi
+              if [ "$(< found)" != "$at" ]; then
+                echo "::error::The tag $tag has moved since its nightly was listed, so it isn't deleted."
+                exit 1
+              fi
               gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" > /dev/null || look "git/ref/tags/$tag" deleted
-            elif [ "$(< found)" != gone ]; then
-              echo "::error::The tag $tag has moved since its nightly was listed, so it isn't deleted."
-              exit 1
             fi
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$id" > /dev/null || look "releases/$id" deleted
             echo "Deleted the nightly $tag, with its tag."
           done 3< listed
