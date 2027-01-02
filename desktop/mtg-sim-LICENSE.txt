@@ -1,0 +1,4 @@
+desktop/mtg-sim.png, the PSL icon used as the app's icon, and every image drawn from it, including the Windows icon
+dist/mtg_sim.ico that the build makes:
+
+Copyright 2027 DaHokeyPokey. All rights reserved. Distributed only with this app.
