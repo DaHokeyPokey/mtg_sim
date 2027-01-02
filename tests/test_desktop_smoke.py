@@ -135,6 +135,12 @@ class DesktopTest(unittest.TestCase):
             for field in fields:
                 self.assertTrue(tabs.widget(i).isAncestorOf(field), (i, field))
 
+    def test_the_tests_tab_says_java_memory_is_a_jars_limit(self):
+        tab = self.open_dialog().tabs.widget(2)
+        hint = " ".join(label.text() for label in tab.findChildren(QLabel))
+        self.assertIn("Java memory is the most that each Forge jar may use (Java's heap limit, -Xmx): 2g is 2 GB. "
+                      "forge.exe doesn't get it.", hint)  # sealed_sim.forge_command gives -Xmx only to a jar
+
     def test_the_tests_tab_is_saved_with_ok_and_discarded_with_cancel(self):
         new = {"sim_games": "300", "goldfish_games": "40", "workers": "3", "batch": "10", "game_timeout": "0",
                "java_mem": "4g", "format": "sealed"}

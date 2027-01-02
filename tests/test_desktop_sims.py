@@ -56,6 +56,11 @@ def even(wins, losses):
     return decided(wins, losses, (wins // 2, (wins + losses) // 2), (wins - wins // 2, (wins + losses + 1) // 2))
 
 
+def memory_note(size):
+    """The Test tab's note on Java memory: only a jar gets -Xmx, so it is a limit, not what each Forge uses."""
+    return f"Each Forge jar may use up to {size} of memory (Java's heap limit, -Xmx). forge.exe doesn't get this limit."
+
+
 class FakeSim:
     """Stands in for sealed_sim.run_sim. It waits on the test's thread for what the test does next. After a cancel it
     ends only once the test lets Forge end."""
@@ -212,7 +217,7 @@ class ChoicesTest(SimScreens):
             self.assertEqual([field.isVisible() for field in fields], list(map(bool, shown)))
             self.assertEqual((tab.run_button.text(), tab.run_button.isEnabled(), tab.start_over_button.isVisible()),
                              (button, True, False))
-            self.assertEqual("Each Forge uses about 2 GB of memory." in texts(tab), mode != "draw")
+            self.assertEqual(memory_note("2 GB") in texts(tab), mode != "draw")
 
     def test_what_the_page_shows_is_what_runs(self):
         tab = self.open_tab()
@@ -262,17 +267,26 @@ class ChoicesTest(SimScreens):
         self.end()
         self.settings().setValue("batch", "25")
         self.choose(tab, "goldfish")
-        self.assertEqual((tab.games.value(), tab.workers.value()), (40, 1))
+        self.assertEqual((tab.games.value(), tab.workers.value()), (40, 3))  # another test starts again
         self.start(tab)
-        self.assertEqual(self.sim.calls[1][2].batch, 25)
+        self.assertEqual((self.sim.calls[1][2].batch, self.sim.calls[1][2].workers), (25, 3))
+
+    def test_another_deck_starts_again_from_the_settings_forge_at_once(self):
+        self.settings().setValue("workers", "3")
+        tab = self.open_tab()
+        tab.workers.setValue(1)
+        self.choose(tab, theirs=1 - tab.their_deck.currentIndex())
+        self.assertEqual(tab.workers.value(), 3)
+        self.start(tab)
+        self.assertEqual(self.sim.calls[0][2].workers, 3)
 
     def test_the_memory_note_follows_the_java_memory_setting(self):
         tab = self.open_tab()
-        self.assertEqual(tab.memory.text(), "Each Forge uses about 2 GB of memory.")
+        self.assertEqual(tab.memory.text(), memory_note("2 GB"))
         self.window.page.back_button.click()
         self.settings().setValue("java_mem", "512m")
         tab = self.open_tests()
-        self.assertEqual(tab.memory.text(), "Each Forge uses about 512 MB of memory.")
+        self.assertEqual(tab.memory.text(), memory_note("512 MB"))
         tab.games.setValue(123)
         tab.workers.setValue(5)
         self.settle()
@@ -282,7 +296,7 @@ class ChoicesTest(SimScreens):
         dialog.tests["java_mem"].setText("4G")
         dialog.accept()  # OK
         self.settle()
-        self.assertEqual(tab.memory.text(), "Each Forge uses about 4 GB of memory.")
+        self.assertEqual(tab.memory.text(), memory_note("4 GB"))
         self.assertEqual((tab.games.value(), tab.workers.value()), (123, 5))  # an open tab keeps its own
 
     def test_without_their_decks_there_is_no_full_sim(self):

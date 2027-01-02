@@ -131,7 +131,8 @@ class SettingsDialog(FormDialog):
         pair.addStretch()  # the last field is alone on its line
         tests.addWidget(look.plain_label("Every new test starts with these, and a matchup's Test tab can still change "
                                          "its games and Forge at once. A time limit of 0 seconds means none. Java "
-                                         "memory is the most that each Forge can use: 2g is 2 GB.", "secondary"))
+                                         "memory is the most that each Forge jar may use (Java's heap limit, -Xmx): "
+                                         "2g is 2 GB. forge.exe doesn't get it.", "secondary"))
 
         self.nightly = look.CheckBox("Get &nightly builds", checked=settings.value("nightly", False, bool))
         row = QVBoxLayout(spacing=4)

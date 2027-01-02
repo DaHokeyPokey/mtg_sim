@@ -300,7 +300,8 @@ class SimTab(QWidget):
         self.set_games(test)
 
     def show_memory(self, test):
-        self.memory.setText(f"Each Forge uses about {sims.memory(test.java_mem)} of memory.")
+        self.memory.setText(f"Each Forge jar may use up to {sims.memory(test.java_mem)} of memory (Java's heap limit, "
+                            "-Xmx). forge.exe doesn't get this limit.")
 
     def set_games(self, test):
         with QSignalBlocker(self.games), QSignalBlocker(self.new_match):  # nothing new to look up
@@ -322,9 +323,10 @@ class SimTab(QWidget):
         return self.run if self.run and self.run.path == self.path else None
 
     def another_test(self):
-        """Another test was chosen. Its games are those that were asked for before."""
+        """Another test was chosen. Its games are those that were asked for before, and Forge at once the setting."""
         self.error, self.state, self.typed, self.drawing, self.draws = "", None, False, None, None
         self.kept = True  # or it isn't about this test
+        self.workers.setValue(self.options()["workers"])  # a number typed for one test isn't for the next
         self.look_up()
 
     def other_games(self):
