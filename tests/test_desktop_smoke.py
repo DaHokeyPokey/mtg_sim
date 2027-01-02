@@ -13,9 +13,9 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"  # before any Qt import: no test may
 
 try:
     from PySide6.QtCore import QObject, QSettings
-    from PySide6.QtGui import QAccessible
+    from PySide6.QtGui import QAccessible, QKeySequence
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QDialogButtonBox, QLabel, QLineEdit, QMenu
+    from PySide6.QtWidgets import QApplication, QDialogButtonBox, QLabel, QLineEdit, QMenu, QMessageBox
 except ModuleNotFoundError as exc:
     if exc.name != "PySide6":  # a broken install must fail, not skip
         raise
@@ -209,6 +209,30 @@ class DesktopTest(unittest.TestCase):
     def test_settings_is_in_the_file_menu(self):
         menus = [m.title() for m in self.window.findChildren(QMenu) if self.window.settings_action in m.actions()]
         self.assertEqual(menus, ["&File"])
+
+    def test_exit_is_last_in_the_file_menu_after_a_separator(self):
+        file_menu = self.window.settings_action.associatedObjects()[0]
+        settings, separator, exit_action = file_menu.actions()
+        self.assertTrue(separator.isSeparator())
+        self.assertIs(exit_action, self.window.exit_action)
+        self.assertEqual(exit_action.text(), "E&xit")
+        # Ctrl+Q on Ubuntu; Windows has no standard quit shortcut, so it gets none
+        self.assertEqual(exit_action.shortcuts(), QKeySequence.keyBindings(QKeySequence.StandardKey.Quit))
+
+    def test_exit_closes_the_window(self):
+        self.window.exit_action.trigger()
+        self.assertFalse(self.window.isVisible())
+
+    def test_exit_asks_first_while_a_build_or_a_test_runs_as_the_close_button_does(self):
+        for running in "building", "testing":
+            with self.subTest(running), mock.patch.object(self.window, running, mock.Mock(path=self.dir / "Week 6")):
+                self.window.exit_action.trigger()
+                question = app.activeModalWidget()
+                self.assertIsInstance(question, QMessageBox)
+                self.assertEqual(question.windowTitle(), "Close the app?")
+                self.assertTrue(self.window.isVisible())
+                question.button(QMessageBox.StandardButton.Cancel).click()
+                self.assertTrue(self.window.isVisible())
 
     def test_each_field_has_a_label(self):
         dialog = self.open_dialog()
