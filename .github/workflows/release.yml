@@ -229,14 +229,14 @@ jobs:
           answer = json.loads("\n".join(lines[lines.index("") + 1:])) if status == "200" else None
           what, *args = sys.argv[1:]
           found = ""
-          if what == "release":  # the nightly with the ID args[0]: still as listed, made a draft since, or gone
+          if what == "release":  # the nightly with the ID args[0]: still as listed, a draft as listed, made a draft since, or gone
               with open("releases.json", encoding="utf-8") as file:
                   [listed] = [release for release in json.load(file) if str(release["id"]) == args[0]]
               def same(release):
                   return release["id"], release["tag_name"], release["prerelease"], release["target_commitish"], release["author"]["login"]
               if answer and (same(answer) != same(listed) or listed["draft"] and not answer["draft"]):
                   stop(f"The nightly {listed['tag_name']} changed after it was listed, so it isn't deleted.")
-              found = "gone" if not answer else "drafted" if answer["draft"] and not listed["draft"] else "still"
+              found = ("gone" if not answer else "draft" if listed["draft"] else "drafted" if answer["draft"] else "still")
           elif what == "tag":  # where the tag is, or gone
               found = f"{answer['object']['type']} {answer['object']['sha']}" if answer else "gone"
           elif answer:  # deleted: gone after a delete that failed, as when another run's clean-up deleted it first
@@ -264,7 +264,7 @@ jobs:
           EOF
           : > listed
           while read -r id tag kind at <&3; do
-            if [ "$kind" = draft ]; then # a draft with its tag is a publish not finished: left alone
+            if [ "$kind" = draft ]; then # a draft with its tag, or that gets it back, is a publish not finished: left alone
               look "git/ref/tags/$tag" tag
               if [ "$(< found)" != gone ]; then
                 continue
@@ -286,6 +286,10 @@ jobs:
             # its tag first, so that a re-run still lists a nightly whose own delete failed
             look "git/ref/tags/$tag" tag
             if [ "$(< found)" != gone ]; then # gone: by an earlier try, or with another run's clean-up
+              if [ "$release" = draft ]; then # listed without its tag, which is back: a publish not finished
+                echo "The nightly $tag is a draft with its tag again, a publish not finished: left alone."
+                continue
+              fi
               if [ "$release" = drafted ]; then
                 echo "::error::The nightly $tag was made a draft with its tag still there, so it isn't deleted."
                 exit 1

@@ -1093,6 +1093,22 @@ class ReleaseStepsInBashTest(unittest.TestCase):
         self.assertEqual(calls, self.asked(answers))
         self.assertEqual(self.deletes(calls), ["git/refs/tags/v0.1.0.1", "releases/201"])
 
+    def test_a_nightlys_draft_that_gets_its_tag_back_after_the_listing_is_left_alone(self):
+        # listed without its tag, as a clean-up that failed would leave it, then its tag made again, as by a re-run
+        # of its publish: a publish not finished, whatever commit the tag is at
+        nightlies = self.nightlies(12)
+        draft = {**nightlies[0], "draft": True}
+        for at in sha(201), self.OTHER:
+            with self.subTest(at=at):
+                answers = [self.listing(draft, *nightlies[1:]), self.get("git/ref/tags/v0.1.0.1", 404),
+                           self.get("releases/201", 200, draft), self.ref("v0.1.0.1", at), *self.cleaned(nightlies[1])]
+                ended, printed, calls = self.run_steps("nightly", "v0.1.0.12", answers, CLEAN_UP)
+                self.assertEqual(ended, 0, printed)
+                self.assertIn("The nightly v0.1.0.1 is a draft with its tag again, a publish not finished: left alone.",
+                              printed)
+                self.assertEqual(calls, self.asked(answers))
+                self.assertEqual(self.deletes(calls), ["git/refs/tags/v0.1.0.2", "releases/202"])  # the next one only
+
     def test_a_delete_that_fails_is_fine_only_if_another_runs_clean_up_deleted_it_first(self):
         nightly = self.nightlies(11)[0]
         listed = [self.listing(*self.nightlies(11)), self.get("releases/201", 200, nightly), self.ref("v0.1.0.1", sha(201)),
@@ -1247,7 +1263,8 @@ class ReadmeTest(unittest.TestCase):
                       "**Re-run all jobs** stops at the first check", "never as the latest",
                       "makes the highest release by version the latest", "looks again after each change",
                       "each after its tag", "never deletes a tag without its nightly",
-                      "A re-run finds a nightly whose tag was deleted"):
+                      "A re-run finds a nightly whose tag was deleted",
+                      "leaves alone a nightly's draft that still has its tag or gets it back"):
             self.assertIn(words, ci)
         for words in "one at a time", "clean-up job", "clean-up at a time":
             self.assertNotIn(words, ci)  # the clean-up is the release job's last step, and no run waits for another
