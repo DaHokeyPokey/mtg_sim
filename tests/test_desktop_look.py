@@ -421,9 +421,14 @@ class LookTest(unittest.TestCase):
     def test_fields_and_buttons_are_36_pixels_tall(self):
         self.open_window()
         dialog = self.open_dialog()
-        controls = [dialog.forge_jar, dialog.matchup_folder, dialog.model, dialog.new_key,
+        controls = [dialog.forge_jar, dialog.matchup_folder, dialog.model, dialog.new_key, *dialog.tests.values(),
                     *dialog.findChildren(QPushButton)]
-        self.assertEqual([control.height() for control in controls], [36] * 10)
+        heights = {}
+        for i in range(dialog.tabs.count()):  # a tab is laid out once it's shown
+            dialog.tabs.setCurrentIndex(i)
+            app.processEvents()
+            heights |= {control: control.height() for control in controls if control.isVisible()}
+        self.assertEqual([heights.get(control) for control in controls], [36] * 17)
 
     def test_keyboard_focus_is_visible_on_every_control(self):
         combo, main, tabs, back = QComboBox(), QPushButton("OK"), QTabWidget(), QPushButton("‹")
@@ -473,15 +478,20 @@ class LookTest(unittest.TestCase):
 
     def test_tab_moves_through_the_dialog_in_reading_order(self):
         dialog = self.open_dialog()
-        expected = [dialog.forge_jar, dialog.forge_jar_browse, dialog.matchup_folder, dialog.matchup_folder_browse,
-                    dialog.model, dialog.new_key, dialog.save_key, dialog.remove_key, dialog.nightly,
-                    *dialog.findChild(QDialogButtonBox).buttons()]
-        dialog.forge_jar.setFocus()
-        visited = []
-        for _ in expected:
-            visited.append(dialog.focusWidget())
-            dialog.focusNextChild()
-        self.assertEqual(visited, expected)
+        bar, buttons = dialog.tabs.tabBar(), dialog.findChild(QDialogButtonBox).buttons()
+        for i, fields in enumerate(((dialog.forge_jar, dialog.forge_jar_browse, dialog.matchup_folder,
+                                     dialog.matchup_folder_browse),
+                                    (dialog.model, dialog.new_key, dialog.save_key, dialog.remove_key),
+                                    dialog.tests.values(), (dialog.nightly,))):
+            with self.subTest(dialog.tabs.tabText(i)):
+                dialog.tabs.setCurrentIndex(i)
+                expected = [bar, *fields, *buttons]
+                bar.setFocus()
+                visited = []
+                for _ in expected:
+                    visited.append(dialog.focusWidget())
+                    dialog.focusNextChild()
+                self.assertEqual(visited, expected)
 
     # Errors
 

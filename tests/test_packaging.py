@@ -1247,6 +1247,21 @@ class ReadmeTest(unittest.TestCase):
                       "`/opt/mtg-sim`", "`mtg-sim`", "Java 17", "Forge", "`ANTHROPIC_API_KEY`", "`sudo apt remove mtg-sim`"):
             self.assertIn(words, install)
 
+    def test_the_settings_say_that_cancel_leaves_a_saved_or_removed_key(self):
+        [sentence] = [s for s in heading(self.readme, "Desktop app").split(". ") if "**OK** saves all of them" in s]
+        for words in ("**Cancel** discards the changes not yet saved with **OK**",
+                      "**Save key** and **Remove key** act at once"):  # as the Settings dialog does
+            self.assertIn(words, sentence)
+
+    def test_java_memory_is_a_jars_limit_that_forge_exe_doesnt_get(self):
+        # sealed_sim.forge_command gives -Xmx only to a jar, so no line may say how much memory each Forge uses
+        lines = self.readme.splitlines()
+        for start in "- **Tests**:", "| `--workers` |", "| `--java-mem` |":
+            [line] = [line for line in lines if line.startswith(start)]
+            self.assertNotIn("uses about", line)
+            for words in "may use", "`-Xmx`", "`forge.exe` doesn't get":
+                self.assertIn(words, line)
+
     def test_no_line_says_to_keep_the_api_key_in_a_startup_file_or_an_account_variable(self):
         for line in self.readme.splitlines():
             if "ANTHROPIC_API_KEY" in line:

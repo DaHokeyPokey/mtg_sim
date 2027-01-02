@@ -56,6 +56,11 @@ def even(wins, losses):
     return decided(wins, losses, (wins // 2, (wins + losses) // 2), (wins - wins // 2, (wins + losses + 1) // 2))
 
 
+def memory_note(size):
+    """The Test tab's note on Java memory: only a jar gets -Xmx, so it is a limit, not what each Forge uses."""
+    return f"Each Forge jar may use up to {size} of memory (Java's heap limit, -Xmx). forge.exe doesn't get this limit."
+
+
 class FakeSim:
     """Stands in for sealed_sim.run_sim. It waits on the test's thread for what the test does next. After a cancel it
     ends only once the test lets Forge end."""
@@ -212,7 +217,7 @@ class ChoicesTest(SimScreens):
             self.assertEqual([field.isVisible() for field in fields], list(map(bool, shown)))
             self.assertEqual((tab.run_button.text(), tab.run_button.isEnabled(), tab.start_over_button.isVisible()),
                              (button, True, False))
-            self.assertEqual("Each Forge uses about 2 GB of memory." in texts(tab), mode != "draw")
+            self.assertEqual(memory_note("2 GB") in texts(tab), mode != "draw")
 
     def test_what_the_page_shows_is_what_runs(self):
         tab = self.open_tab()
@@ -247,6 +252,53 @@ class ChoicesTest(SimScreens):
         self.choose(tab, theirs=1)
         self.assertEqual(tab.games.value(), 300)
 
+    def test_every_new_test_starts_from_the_settings_and_they_reach_the_engine(self):
+        for key, value in {"sim_games": "300", "goldfish_games": "40", "workers": "3", "batch": "10",
+                           "game_timeout": "0", "java_mem": "4g", "format": "sealed"}.items():
+            self.settings().setValue(key, value)
+        tab = self.open_tab()
+        self.assertEqual((tab.games.value(), tab.workers.value()), (300, 3))
+        tab.workers.setValue(1)  # one test can still differ
+        self.start(tab)
+        args = self.sim.calls[0][2]
+        self.assertEqual((args.games, args.workers, args.batch, args.game_timeout, args.java_mem, args.format),
+                         (300, 1, 10, 0, "4g", "sealed"))
+        self.sim.finish(even(200, 100))
+        self.end()
+        self.settings().setValue("batch", "25")
+        self.choose(tab, "goldfish")
+        self.assertEqual((tab.games.value(), tab.workers.value()), (40, 3))  # another test starts again
+        self.start(tab)
+        self.assertEqual((self.sim.calls[1][2].batch, self.sim.calls[1][2].workers), (25, 3))
+
+    def test_another_deck_starts_again_from_the_settings_forge_at_once(self):
+        self.settings().setValue("workers", "3")
+        tab = self.open_tab()
+        tab.workers.setValue(1)
+        self.choose(tab, theirs=1 - tab.their_deck.currentIndex())
+        self.assertEqual(tab.workers.value(), 3)
+        self.start(tab)
+        self.assertEqual(self.sim.calls[0][2].workers, 3)
+
+    def test_the_memory_note_follows_the_java_memory_setting(self):
+        tab = self.open_tab()
+        self.assertEqual(tab.memory.text(), memory_note("2 GB"))
+        self.window.page.back_button.click()
+        self.settings().setValue("java_mem", "512m")
+        tab = self.open_tests()
+        self.assertEqual(tab.memory.text(), memory_note("512 MB"))
+        tab.games.setValue(123)
+        tab.workers.setValue(5)
+        self.settle()
+        self.window.settings_action.trigger()
+        dialog = app.activeModalWidget()
+        self.assertIsInstance(dialog, desktop_window.SettingsDialog)
+        dialog.tests["java_mem"].setText("4G")
+        dialog.accept()  # OK
+        self.settle()
+        self.assertEqual(tab.memory.text(), memory_note("4 GB"))
+        self.assertEqual((tab.games.value(), tab.workers.value()), (123, 5))  # an open tab keeps its own
+
     def test_without_their_decks_there_is_no_full_sim(self):
         self.path = self.built()
         plan = json.loads((self.path / "plan.json").read_text(encoding="utf-8"))
@@ -262,10 +314,10 @@ class ChoicesTest(SimScreens):
         go, real = threading.Event(), sims.look_up
         self.addCleanup(go.set)
 
-        def look_up(path, plan, test, forge, cancel):
+        def look_up(path, plan, test, forge, cancel, games):
             if test.theirs == 1:
                 go.wait(30)
-            return real(path, plan, test, forge, cancel)
+            return real(path, plan, test, forge, cancel, games)
         with mock.patch.object(sims, "look_up", look_up):
             tab.their_deck.setCurrentIndex(1)
             app.processEvents()
@@ -283,7 +335,7 @@ class ChoicesTest(SimScreens):
         tab, cancels = self.open_tab(), []
         tabs = self.window.page.tabs
 
-        def look_up(path, plan, test, forge, cancel):
+        def look_up(path, plan, test, forge, cancel, games):
             cancels.append(cancel)
             cancel.wait(30)
         with mock.patch.object(sims, "look_up", look_up):
