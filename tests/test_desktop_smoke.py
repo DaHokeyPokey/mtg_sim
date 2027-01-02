@@ -28,6 +28,9 @@ from desktop import keystore, look, window as desktop_window  # noqa: E402
 
 FAKE_KEY = "sk-ant-fake-key-for-tests"
 OK, CANCEL = QDialogButtonBox.StandardButton.Ok, QDialogButtonBox.StandardButton.Cancel
+# The Tests tab's defaults, as OK saves them
+TESTS = {"sim_games": "1000", "goldfish_games": "200", "workers": "2", "batch": "50", "game_timeout": "300",
+         "java_mem": "2g", "format": "constructed"}
 
 
 class FailingSettings(QSettings):
@@ -100,6 +103,15 @@ class DesktopTest(unittest.TestCase):
         settings = self.saved()
         return [settings.value("forge_jar"), settings.value("matchup_folder"), settings.value("model")]
 
+    def shown_tests(self, dialog):
+        """What the Tests tab shows, as OK would save it."""
+        return {key: field.currentData() if key == "format" else field.text() for key, field in dialog.tests.items()}
+
+    def fill_tests(self, dialog, values):
+        for key, value in values.items():
+            field = dialog.tests[key]
+            field.setCurrentIndex(field.findData(value)) if key == "format" else field.setText(value)
+
     def test_defaults_when_nothing_is_saved(self):
         self.assertTrue(self.window.isVisible())
         self.assertEqual(self.in_use(), [None] * 3)
@@ -108,6 +120,71 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual([dialog.model.itemText(i) for i in range(dialog.model.count())],
                          [sealed_sim.DEFAULT_MODEL, "claude-sonnet-5-5"])
         self.assertFalse(dialog.nightly.isChecked())
+        self.assertEqual(self.shown_tests(dialog), TESTS)
+        self.assertEqual([dialog.tests["format"].itemText(i) for i in range(dialog.tests["format"].count())],
+                         ["Constructed", "Sealed"])
+
+    def test_the_settings_are_on_four_tabs(self):
+        dialog = self.open_dialog()
+        tabs = dialog.tabs
+        self.assertEqual([tabs.tabText(i) for i in range(tabs.count())], ["&General", "&Claude", "&Tests", "&Updates"])
+        self.assertEqual(tabs.currentIndex(), 0)
+        for i, fields in enumerate(((dialog.forge_jar, dialog.matchup_folder),
+                                    (dialog.model, dialog.new_key, dialog.save_key, dialog.remove_key, dialog.api_key),
+                                    dialog.tests.values(), (dialog.nightly,))):
+            for field in fields:
+                self.assertTrue(tabs.widget(i).isAncestorOf(field), (i, field))
+
+    def test_the_tests_tab_says_java_memory_is_a_jars_limit(self):
+        tab = self.open_dialog().tabs.widget(2)
+        hint = " ".join(label.text() for label in tab.findChildren(QLabel))
+        self.assertIn("Java memory is the most that each Forge jar may use (Java's heap limit, -Xmx): 2g is 2 GB. "
+                      "forge.exe doesn't get it.", hint)  # sealed_sim.forge_command gives -Xmx only to a jar
+
+    def test_the_tests_tab_is_saved_with_ok_and_discarded_with_cancel(self):
+        new = {"sim_games": "300", "goldfish_games": "40", "workers": "3", "batch": "10", "game_timeout": "0",
+               "java_mem": "4g", "format": "sealed"}
+        dialog = self.open_dialog()
+        self.fill_tests(dialog, new)
+        self.press(dialog, CANCEL)
+        self.assertEqual(self.saved().allKeys(), [])
+        dialog = self.open_dialog()
+        self.assertEqual(self.shown_tests(dialog), TESTS)
+        self.fill_tests(dialog, new | {"batch": " 10 ", "workers": "+3"})  # the command line takes these too
+        self.press(dialog, OK)
+        self.assertEqual({key: self.on_disk()[key] for key in TESTS}, new)
+        self.open_window()
+        self.assertEqual(self.shown_tests(self.open_dialog()), new)
+
+    def test_a_missing_or_bad_saved_tests_value_is_the_default(self):
+        settings = self.saved()
+        settings.setValue("workers", "5")
+        settings.setValue("batch", "none")
+        settings.setValue("format", "draft")
+        self.assertEqual(self.shown_tests(self.open_dialog()), TESTS | {"workers": "5"})
+
+    def test_a_bad_tests_value_is_refused_with_a_plain_message_and_nothing_is_saved(self):
+        self.without_environment_key()
+        for key, text, message in (
+                ("sim_games", "0", "Games for a full sim must be a whole number from 1 to 100,000."),
+                ("goldfish_games", "100001", "Games for goldfish must be a whole number from 1 to 100,000."),
+                ("workers", "65", "Forge at once must be a whole number from 1 to 64."),
+                ("batch", "ten", "Games per Forge launch must be a whole number, 1 or more."),
+                ("game_timeout", "-1", "Time limit per game must be a whole number of seconds, 0 for none."),
+                ("java_mem", "2 GB", "Java memory per Forge must be a number with k, m or g after it, like 2g.")):
+            with self.subTest(key):
+                dialog = self.open_dialog()
+                dialog.new_key.setText(FAKE_KEY)
+                dialog.tests[key].setText(text)
+                with mock.patch.object(QAccessible, "updateAccessibility") as announce:
+                    self.press(dialog, OK, closes=False)
+                self.assertEqual(dialog.error.text(), message)
+                self.assertEqual(announce.call_args.args[0].message(), message)
+                self.assertIs(dialog.tabs.currentWidget(), dialog.tabs.widget(2))
+                self.assertIs(dialog.focusWidget(), dialog.tests[key])
+                self.assertEqual(self.saved().allKeys(), [])
+                self.store.write.assert_not_called()  # nor the key typed with it
+                self.press(dialog, CANCEL)
 
     def test_get_nightly_builds_is_a_check_box_that_is_off_until_ticked_and_saved_with_ok(self):
         dialog = self.open_dialog()
@@ -136,7 +213,7 @@ class DesktopTest(unittest.TestCase):
     def test_each_field_has_a_label(self):
         dialog = self.open_dialog()
         labelled = [label.buddy() for label in dialog.findChildren(QLabel)]
-        for field in (dialog.forge_jar, dialog.matchup_folder, dialog.model, dialog.new_key):
+        for field in (dialog.forge_jar, dialog.matchup_folder, dialog.model, dialog.new_key, *dialog.tests.values()):
             self.assertIn(field, labelled)
 
     def test_ok_saves_and_a_new_window_has_the_saved_settings(self):
@@ -145,7 +222,8 @@ class DesktopTest(unittest.TestCase):
         self.fill(dialog, *new)
         self.press(dialog, OK)
         self.assertEqual(self.in_use(), new)
-        self.assertEqual(self.on_disk(), {**dict(zip(("forge_jar", "matchup_folder", "model"), new)), "nightly": "false"})
+        self.assertEqual(self.on_disk(),
+                         {**dict(zip(("forge_jar", "matchup_folder", "model"), new)), "nightly": "false", **TESTS})
         self.open_window()
         self.assertEqual(self.fields(self.open_dialog()), new)
 
@@ -235,7 +313,7 @@ class DesktopTest(unittest.TestCase):
         self.press(dialog, OK)
         self.assertEqual(self.in_use(), ["C:/new.jar", "C:/new", "claude-sonnet-5-5"])
         self.assertEqual(self.on_disk(), {"forge_jar": "C:/new.jar", "matchup_folder": "C:/new",
-                                          "model": "claude-sonnet-5-5", "nightly": "false"})
+                                          "model": "claude-sonnet-5-5", "nightly": "false", **TESTS})
 
     def test_blank_model_falls_back_to_the_default(self):
         self.saved().setValue("model", "claude-sonnet-5-5")
@@ -282,7 +360,8 @@ class DesktopTest(unittest.TestCase):
             self.assert_not_shown(FAKE_KEY)
             self.press(dialog, OK)
         self.assertNotIn(FAKE_KEY, self.ini.read_text(encoding="utf-8"))
-        self.assertEqual(sorted(self.saved().allKeys()), ["forge_jar", "matchup_folder", "model", "nightly"])
+        self.assertEqual(sorted(self.saved().allKeys()),
+                         sorted(["forge_jar", "matchup_folder", "model", "nightly", *TESTS]))
 
     def test_a_missing_api_key_is_reported(self):
         with mock.patch.dict(os.environ):

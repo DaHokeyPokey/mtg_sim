@@ -8,7 +8,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
                                QFrame, QHBoxLayout, QHeaderView, QLineEdit, QMainWindow, QMessageBox,
                                QPlainTextEdit, QPushButton, QSizePolicy, QStackedWidget, QTableWidget,
-                               QTableWidgetItem, QVBoxLayout, QWidget)
+                               QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
 import sealed_sim
 from desktop import keystore, look, matchups, sim_tab, sims, updates
@@ -43,8 +43,9 @@ class FormDialog(QDialog):
         self.error = look.ErrorLabel()
         self.error.hide()
 
-    def add_path(self, title, path, browse, name=None):
-        """Add a path field with a Browse button, which is named after the title or name. Returns both and the row."""
+    def add_path(self, title, path, browse, name=None, form=None):
+        """Add a path field with a Browse button, which is named after the title or name, to form or the dialog's
+        fields. Returns both and the row."""
         edit, button = QLineEdit(path), QPushButton("Browse...")
         button.setAccessibleName(f"Browse for {name or title.replace('&', '').rstrip(':')}")
         button.clicked.connect(lambda: edit.setText(browse(edit.text()) or edit.text()))  # "" when cancelled
@@ -52,7 +53,7 @@ class FormDialog(QDialog):
         line = QHBoxLayout(spacing=8)
         line.addWidget(edit)
         line.addWidget(button)
-        return edit, button, add_row(self.form, title, edit, line)
+        return edit, button, add_row(form or self.form, title, edit, line)
 
     def finish(self):
         """Add the error message and the buttons, below the fields. Returns the main button."""
@@ -71,24 +72,34 @@ class FormDialog(QDialog):
 
 
 class SettingsDialog(FormDialog):
-    """Edits the saved settings: OK saves them, Cancel discards the changes. Save key and Remove key act at once."""
+    """Edits the saved settings, on a tab for each part: OK saves all of them, Cancel discards the changes. Save key and
+    Remove key act at once."""
+    # The Tests tab's fields, two on a line. Their Alt letters aren't the tabs' own: G, C, T and U.
+    TESTS = (("sim_games", "Games for a &full sim:"), ("goldfish_games", "Games for g&oldfish:"),
+             ("workers", "Forge &at once:"), ("batch", "Games per Forge &launch:"),
+             ("game_timeout", "Time li&mit per game:"), ("java_mem", "&Java memory per Forge:"),
+             ("format", "Forge game t&ype:"))
 
     def __init__(self, new_settings, parent):
         super().__init__("Settings", parent)
         self.new_settings = new_settings
         settings = new_settings()
+        self.tabs = QTabWidget()
+        self.form.addWidget(self.tabs)
+        general, claude, tests, updates = map(self.add_tab, ("&General", "&Claude", "&Tests", "&Updates"))
         self.forge_jar, self.forge_jar_browse, _ = self.add_path(
             "&Forge jar:", settings.value("forge_jar", "", str),
-            lambda path: QFileDialog.getOpenFileName(self, "Forge jar", path, "Forge (*.jar *.exe);;All files (*)")[0])
+            lambda path: QFileDialog.getOpenFileName(self, "Forge jar", path, "Forge (*.jar *.exe);;All files (*)")[0],
+            form=general)
         self.matchup_folder, self.matchup_folder_browse, _ = self.add_path(
             "Matchup f&older:", settings.value("matchup_folder", "", str),
-            lambda path: QFileDialog.getExistingDirectory(self, "Matchup folder", path))
+            lambda path: QFileDialog.getExistingDirectory(self, "Matchup folder", path), form=general)
 
         self.model = QComboBox(editable=True)
         self.model.setCompleter(None)  # it would turn a typed claude-sonnet-5 into claude-sonnet-5-5
         self.model.addItems([sealed_sim.DEFAULT_MODEL, "claude-sonnet-5-5"])
         self.model.setCurrentText(settings.value("model", sealed_sim.DEFAULT_MODEL, str))
-        add_row(self.form, "Claude &model:", self.model)
+        add_row(claude, "Claude &model:", self.model)
 
         # A key is never shown: the field only takes a new one, in dots, and is emptied once it's used.
         self.new_key = QLineEdit(echoMode=QLineEdit.EchoMode.Password,
@@ -100,15 +111,46 @@ class SettingsDialog(FormDialog):
         for widget in (self.new_key, self.save_key, self.remove_key):
             line.addWidget(widget)
         self.api_key = look.plain_label(keystore.status(), "secondary")
-        add_row(self.form, "Claude API &key:", self.new_key, line).addWidget(self.api_key)
+        add_row(claude, "Claude API &key:", self.new_key, line).addWidget(self.api_key)
+
+        saved = sims.saved_options(settings.value)
+        self.tests = {}  # {key: its field}
+        for i, (key, title) in enumerate(self.TESTS):
+            if key == "format":
+                field = QComboBox()
+                for name in sims.GAME_TYPES:
+                    field.addItem(name.capitalize(), name)
+                field.setCurrentIndex(field.findData(saved[key]))
+            else:
+                field = QLineEdit(str(saved[key]))
+            if i % 2 == 0:
+                pair = QHBoxLayout(spacing=16)
+                tests.addLayout(pair)
+            self.tests[key] = field
+            add_row(pair, title, field)
+        pair.addStretch()  # the last field is alone on its line
+        tests.addWidget(look.plain_label("Every new test starts with these, and a matchup's Test tab can still change "
+                                         "its games and Forge at once. A time limit of 0 seconds means none. Java "
+                                         "memory is the most that each Forge jar may use (Java's heap limit, -Xmx): "
+                                         "2g is 2 GB. forge.exe doesn't get it.", "secondary"))
 
         self.nightly = look.CheckBox("Get &nightly builds", checked=settings.value("nightly", False, bool))
         row = QVBoxLayout(spacing=4)
         row.addWidget(self.nightly)
         row.addWidget(look.plain_label("Check for updates then also offers test builds, made from each change before "
                                        "the next release. They can have bugs.", "secondary"))
-        self.form.addLayout(row)
+        updates.addLayout(row)
+        for form in (general, claude, tests, updates):
+            form.addStretch()
         self.finish()
+
+    def add_tab(self, title):
+        """Add a tab. Returns the layout for its fields."""
+        page = QWidget()
+        form = QVBoxLayout(page, spacing=16)
+        form.setContentsMargins(0, 16, 0, 0)
+        self.tabs.addTab(page, title)
+        return form
 
     def change_key(self, change, *key):
         """Save or remove the key now. Returns whether that worked; if not, the error says why."""
@@ -125,13 +167,23 @@ class SettingsDialog(FormDialog):
         return not problem
 
     def accept(self):
+        tests = {}
+        for key, title in self.TESTS:
+            field = self.tests[key]
+            try:
+                tests[key] = str(sims.option(key, field.currentData() if key == "format" else field.text()))
+            except ValueError as rule:  # before the key: nothing is saved
+                self.tabs.setCurrentWidget(field.parentWidget())
+                field.setFocus()
+                self.error.show_error(f"{title.replace('&', '').rstrip(':')} must be {rule}.")
+                return
         if self.new_key.text() and not self.change_key(keystore.save, self.new_key.text()):
             return  # a typed key that wasn't saved yet goes with OK too
         settings = self.new_settings()  # a new one for each try: a QSettings never forgets its first error
         values = {"forge_jar": typed_path(self.forge_jar.text()),
                   "matchup_folder": typed_path(self.matchup_folder.text()),
                   "model": self.model.currentText().strip() or sealed_sim.DEFAULT_MODEL,
-                  "nightly": self.nightly.isChecked()}
+                  "nightly": self.nightly.isChecked(), **tests}  # as text: a number may be too big for Qt
         before = {key: settings.value(key) for key in values}  # None if it wasn't saved yet
         for key, value in values.items():
             settings.setValue(key, value)
@@ -509,6 +561,7 @@ class MainWindow(QMainWindow):
             tested, *last = self.tested.get(page.path, (None,))
             page.tests = sim_tab.SimTab(page.path, plan,
                                         lambda: typed_path(self.new_settings().value("forge_jar", "", str)),
+                                        lambda: sims.saved_options(self.new_settings().value),
                                         self.testing, last if tested == plan else None)
             page.tests.start.connect(self.start_test)
             page.tests.open_settings.connect(self.open_settings)

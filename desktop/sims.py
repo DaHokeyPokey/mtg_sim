@@ -4,6 +4,7 @@ Python can test it.
 The app plays one pair of decks, or one deck against the goldfish, at a time. It uses the command line's logs and result
 files, so each can go on with the other's runs. Anything in the folder may be missing, damaged or edited by hand.
 """
+import argparse
 import contextlib
 import itertools
 import os
@@ -23,18 +24,80 @@ from sealed_sim import SimError
 SIDES = matchups.SIDES
 GAMES = {"sim": 1000, "goldfish": 200}  # asked for if nothing else was
 MAX_GAMES = 100_000
+MAX_WORKERS = 64
 SHUFFLES = 10_000  # of the draw sim, on the play and again on the draw
 NEEDS_FORGE = "Full sim and goldfish need it. Draw sim works without it."
+GAME_TYPES = ("constructed", "sealed")  # what Forge's -f takes
+
+
+def java_memory(text):
+    """A check of a size for Java's -Xmx, which the command line passes on unchecked."""
+    if not re.fullmatch(r"[1-9][0-9]*[kmg]", text, re.IGNORECASE):
+        raise ValueError(text)
+    return text
+
+
+def memory(java_mem):
+    """A size that java_memory took, in plain words: 2g is "2 GB"."""
+    return f"{java_mem[:-1]} {java_mem[-1].upper()}B"
+
+
+def game_type(text):
+    if text not in GAME_TYPES:
+        raise ValueError(text)
+    return text
+
+
+GAMES_RULE = f"a whole number from 1 to {MAX_GAMES:,}"
+# The Tests settings: {key: (default, check, the most it can be, what it must be)}. The defaults and checks are the
+# command line's, and the games and Forge at once also fit in the Test tab's fields.
+OPTIONS = {
+    "sim_games": (GAMES["sim"], sealed_sim.positive_int, MAX_GAMES, GAMES_RULE),
+    "goldfish_games": (GAMES["goldfish"], sealed_sim.positive_int, MAX_GAMES, GAMES_RULE),
+    "workers": (2, sealed_sim.positive_int, MAX_WORKERS, f"a whole number from 1 to {MAX_WORKERS}"),
+    "batch": (50, sealed_sim.positive_int, None, "a whole number, 1 or more"),
+    "game_timeout": (300, sealed_sim.non_negative_int, None, "a whole number of seconds, 0 for none"),
+    "java_mem": ("2g", java_memory, None, "a number with k, m or g after it, like 2g"),
+    "format": ("constructed", game_type, None, "constructed or sealed"),
+}
+
+
+def option(key, text):
+    """A Tests setting from its typed or saved text. ValueError says what it must be."""
+    _, check, most, rule = OPTIONS[key]
+    try:
+        value = check(str(text).strip())
+    except (ValueError, argparse.ArgumentTypeError):
+        raise ValueError(rule) from None
+    if most and value > most:
+        raise ValueError(rule)
+    return value
+
+
+def saved_options(value):
+    """The Tests settings {key: value}. value(key, default) is what was saved; a missing or bad one is the default."""
+    options = {}
+    for key, (default, *_) in OPTIONS.items():
+        try:
+            options[key] = option(key, value(key, default))
+        except ValueError:
+            options[key] = default
+    return options
 
 
 class Test(NamedTuple):
-    """My deck against one of theirs ("sim") or against the goldfish ("goldfish"). The decks are places in the plan."""
+    """My deck against one of theirs ("sim") or against the goldfish ("goldfish"). The decks are places in the plan.
+    The last four are the command line's options of the same names."""
     mode: str
     mine: int
     theirs: int = 0  # always 0 against the goldfish
     games: int = 0  # 0: as many as were asked for before
     new_match: bool = False  # for every game
-    workers: int = 2
+    workers: int = OPTIONS["workers"][0]
+    batch: int = OPTIONS["batch"][0]  # games per Forge launch, unless every game is a new match
+    game_timeout: int = OPTIONS["game_timeout"][0]
+    java_mem: str = OPTIONS["java_mem"][0]
+    format: str = OPTIONS["format"][0]
 
     @property
     def name(self):
@@ -72,11 +135,12 @@ class State(NamedTuple):
 
 # What there is
 
-def look_up(path, plan, test, forge, cancel):
-    """The State of a test, or None if it was cancelled."""
+def look_up(path, plan, test, forge, cancel, games=0):
+    """The State of a test, or None if it was cancelled. A test of 0 games is for as many as its last run, or if nothing
+    tells, for games, or GAMES without them."""
     asked, new_match = asked_before(path, test)
     if not test.games:
-        test = test._replace(games=asked or GAMES[test.mode], new_match=new_match)
+        test = test._replace(games=asked or games or GAMES[test.mode], new_match=new_match)
     try:
         results = read_results(path, plan, test.mode)
     except Exception:  # damaged
@@ -149,10 +213,12 @@ def forge_problem(forge):
 
 
 def engine_call(path, plan, test, forge):
-    """run_sim's plan, pairs, args and log_prefix for a test, with the command line's defaults."""
+    """run_sim's plan, pairs, args and log_prefix for a test, with its options as the command line takes them."""
     args = sealed_sim.parser().parse_args([test.mode, f"--forge={forge.strip()}", f"--out={path}",
                                            f"--games={test.games}", f"--workers={test.workers}",
-                                           *(["--batch=1"] if test.new_match else [])])
+                                           f"--batch={1 if test.new_match else test.batch}",
+                                           f"--game-timeout={test.game_timeout}", f"--java-mem={test.java_mem}",
+                                           f"--format={test.format}"])
     plan = sealed_sim.goldfish_plan(plan) if test.mode == "goldfish" else plan
     return plan, [(test.mine, test.theirs)], args, test.prefix
 
