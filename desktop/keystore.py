@@ -33,6 +33,15 @@ class NoStore:
         pass
 
 
+def fits(value, shape):
+    """Whether value has shape: a type, [type] for a list of that, or a tuple of shapes, one for each item."""
+    if isinstance(shape, list):
+        return isinstance(value, list) and all(fits(item, shape[0]) for item in value)
+    if isinstance(shape, tuple):
+        return isinstance(value, tuple) and len(value) == len(shape) and all(map(fits, value, shape))
+    return isinstance(value, shape)
+
+
 class SecretService:
     """The key as an item of the user's default keyring, through the Secret Service, which encrypts it at rest. It
     comes in a plain session: only over the user's own session bus. bus makes the calls, SessionBus or a fake in the
@@ -40,9 +49,20 @@ class SecretService:
     SERVICE = "/org/freedesktop/secrets"
     DEFAULT = "/org/freedesktop/secrets/aliases/default"  # the default keyring
     ATTRIBUTES = {"application": "mtg_sim", "account": "claude-api-key"}  # how the app finds its item
+    # Each reply's values, as SessionBus gives them: a type, [type] for a list of them, or a tuple of those. An object
+    # path is a str, and object anything the app doesn't use.
+    REPLIES = {"SearchItems": ([str],), "Unlock": ([str], str), "OpenSession": (object, str),
+               "GetSecret": ((object, object, bytes, object),), "CreateItem": (str, str), "Delete": (str,), "Close": ()}
 
     def __init__(self, bus):
         self.bus = bus
+
+    def call(self, path, interface, method, *args):
+        """bus's reply, checked against REPLIES. OSError(UNREACHABLE) if it isn't what the Secret Service sends."""
+        values = self.bus.call(path, interface, method, *args)
+        if not fits(tuple(values), self.REPLIES[method]):
+            raise OSError(UNREACHABLE)  # the reply stays out of it: it could be the secret
+        return values
 
     def read(self):
         self.asked = False
@@ -53,7 +73,7 @@ class SecretService:
             return ""  # locked, and load() must never ask for a password with ANTHROPIC_API_KEY set
         session = self.open()
         try:
-            secret = self.bus.call(items[0], "org.freedesktop.Secret.Item", "GetSecret", session)[0]
+            secret = self.call(items[0], "org.freedesktop.Secret.Item", "GetSecret", session)[0]
         finally:
             self.close(session)
         return secret[2].decode(errors="replace")  # as with Credential Manager, the engine's check refuses a non-key
@@ -66,7 +86,7 @@ class SecretService:
             properties = {"org.freedesktop.Secret.Item.Label": LABEL,
                           "org.freedesktop.Secret.Item.Attributes": self.ATTRIBUTES}
             secret = (session, b"", key.encode(), "text/plain")
-            _, prompt = self.bus.call(self.DEFAULT, "org.freedesktop.Secret.Collection", "CreateItem", properties,
+            _, prompt = self.call(self.DEFAULT, "org.freedesktop.Secret.Collection", "CreateItem", properties,
                                       secret, True)  # True: it replaces the app's item
             self.settle(prompt)
         finally:
@@ -78,15 +98,15 @@ class SecretService:
         if items:
             self.unlock(items)
         for item in items:
-            self.settle(self.bus.call(item, "org.freedesktop.Secret.Item", "Delete")[0])
+            self.settle(self.call(item, "org.freedesktop.Secret.Item", "Delete")[0])
 
     def find(self):
         """The app's items in the default keyring: one, or none."""
-        return self.bus.call(self.DEFAULT, "org.freedesktop.Secret.Collection", "SearchItems", self.ATTRIBUTES)[0]
+        return self.call(self.DEFAULT, "org.freedesktop.Secret.Collection", "SearchItems", self.ATTRIBUTES)[0]
 
     def unlock(self, paths, ask=True):
         """Unlock paths, asking if they're locked. False if they're locked and ask is False: then nothing is asked."""
-        prompt = self.bus.call(self.SERVICE, "org.freedesktop.Secret.Service", "Unlock", paths)[1]
+        prompt = self.call(self.SERVICE, "org.freedesktop.Secret.Service", "Unlock", paths)[1]
         if prompt != "/" and not ask:
             return False
         self.settle(prompt)
@@ -103,11 +123,11 @@ class SecretService:
             raise OSError(UNREACHABLE)
 
     def open(self):
-        return self.bus.call(self.SERVICE, "org.freedesktop.Secret.Service", "OpenSession", "plain", "")[1]
+        return self.call(self.SERVICE, "org.freedesktop.Secret.Service", "OpenSession", "plain", "")[1]
 
     def close(self, session):
         with contextlib.suppress(OSError):  # the keyring drops it with the app's connection anyway
-            self.bus.call(session, "org.freedesktop.Secret.Session", "Close")
+            self.call(session, "org.freedesktop.Secret.Session", "Close")
 
 
 QtDBus = None

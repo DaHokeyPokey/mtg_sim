@@ -6,6 +6,7 @@ one gives the app a fake connection, and QDBusConnection.sessionBus refuses.
 import importlib.util
 import os
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -210,6 +211,79 @@ class ArgumentTypesTest(unittest.TestCase):
                 self.assertEqual([signature(argument) for argument in arguments], types)
         [created, _, _] = bus.calls[-1][4]
         self.assertEqual(signature(created["org.freedesktop.Secret.Item.Attributes"]), "a{ss}")
+
+
+class Receiver(QtCore.QObject):
+    """Keeps each D-Bus message that comes to its slot."""
+
+    def __init__(self):
+        super().__init__()
+        self.messages = []
+
+    @QtCore.Slot(QtDBus.QDBusMessage)
+    def got(self, message):
+        self.messages.append(message)
+
+
+def wait_until(done):
+    """Let Qt work until done() is true: 5 s at most."""
+    deadline = time.monotonic() + 5
+    while not done():
+        if time.monotonic() > deadline:
+            raise AssertionError("timed out")
+        QtCore.QCoreApplication.processEvents()
+        time.sleep(0.01)
+
+
+@unittest.skipUnless(libdbus(), "needs libdbus, as on Linux, to send D-Bus messages")
+class IncomingValuesTest(unittest.TestCase):
+    """The Secret Service's replies as Qt hands them back: values that came over D-Bus. They come over a private
+    connection in this process, to a QDBusServer on a socket of its own: no bus daemon and no keyring. They come as a
+    signal's values, which Qt reads from the message just as it reads a reply's."""
+    PATH, INTERFACE = "/mtg_sim/tests", "org.mtg_sim.Tests"
+
+    def setUp(self):
+        self.server, self.ends, self.receiver = QtDBus.QDBusServer(), [], Receiver()
+        self.assertTrue(self.server.isConnected())
+        self.server.newConnection.connect(self.ends.append)  # the server's end of each connection to it
+        client = QtDBus.QDBusConnection.connectToPeer(self.server.address(), "mtg-sim-tests-peer")
+        self.addCleanup(QtDBus.QDBusConnection.disconnectFromPeer, "mtg-sim-tests-peer")
+        self.assertTrue(client.isConnected())
+        wait_until(lambda: self.ends)
+        self.addCleanup(lambda: [QtDBus.QDBusConnection.disconnectFromPeer(end.name()) for end in self.ends])
+        self.assertTrue(client.connect("", self.PATH, self.INTERFACE, "Values", self.receiver,
+                                       QtCore.SLOT("got(QDBusMessage)")))
+
+    def carried(self, *values):
+        """values, sent over D-Bus and read back by Qt."""
+        signal = QtDBus.QDBusMessage.createSignal(self.PATH, self.INTERFACE, "Values")
+        signal.setArguments(list(values))
+        self.assertTrue(self.ends[0].send(signal))
+        wait_until(lambda: self.receiver.messages)
+        return self.receiver.messages.pop().arguments()
+
+    def test_a_read_takes_apart_the_replies_qt_hands_back(self):
+        item, session = "/org/freedesktop/secrets/collection/login/1", "/org/freedesktop/secrets/session/s1"
+        secret = (session, b"", FAKE_KEY.encode(), "text/plain")
+        # python() reads these: an array of paths and a structure, as QDBusArguments to read, not Python values
+        [paths], [structure] = self.carried(linux.dbus("ao", [item])), self.carried(linux.dbus("(oayays)", secret))
+        kinds = QtDBus.QDBusArgument.ElementType
+        self.assertEqual((type(paths), paths.currentType(), type(structure), structure.currentType()),
+                         (QtDBus.QDBusArgument, kinds.ArrayType, QtDBus.QDBusArgument, kinds.StructureType))
+        replies = {"SearchItems": lambda: [linux.dbus("ao", [item])],
+                   "Unlock": lambda: [linux.dbus("ao", [item]), QtDBus.QDBusObjectPath("/")],
+                   "OpenSession": lambda: [QtDBus.QDBusVariant(""), QtDBus.QDBusObjectPath(session)],
+                   "GetSecret": lambda: [linux.dbus("(oayays)", secret)],
+                   "Close": lambda: []}
+        bus = FakeBus()
+        bus.answer = lambda message: reply(message, *self.carried(*replies[message.member()]()))
+        self.assertEqual(linux.SecretService(linux.SessionBus(lambda: bus)).read(), FAKE_KEY)
+        self.assertEqual([call[1:4] for call in bus.calls],
+                         [(linux.SecretService.DEFAULT, "org.freedesktop.Secret.Collection", "SearchItems"),
+                          ("/org/freedesktop/secrets", "org.freedesktop.Secret.Service", "Unlock"),
+                          ("/org/freedesktop/secrets", "org.freedesktop.Secret.Service", "OpenSession"),
+                          (item, "org.freedesktop.Secret.Item", "GetSecret"),
+                          (session, "org.freedesktop.Secret.Session", "Close")])
 
 
 def signature(argument):

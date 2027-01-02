@@ -231,19 +231,22 @@ class KeyTest(unittest.TestCase):
 class FakeKeyring:
     """The Secret Service, in memory, as SecretService's bus gives it: each call by path, interface, method and
     arguments, and the prompts. locked: the keyring is locked until a prompt unlocks it. answer: whether the user goes
-    through with a prompt. item_prompt: CreateItem asks too. error: what each call raises."""
+    through with a prompt. item_prompt: CreateItem asks too. error: what each call raises. replies: a method's
+    successful reply, instead of what the method does."""
     INTERFACES = {"OpenSession": "Service", "Unlock": "Service", "SearchItems": "Collection", "CreateItem": "Collection",
                   "GetSecret": "Item", "Delete": "Item", "Close": "Session"}
 
     def __init__(self):
         self.items, self.sessions = {}, set()  # item path: (collection, label, attributes, secret, content type)
-        self.locked, self.answer, self.item_prompt, self.error = False, True, False, None
+        self.locked, self.answer, self.item_prompt, self.error, self.replies = False, True, False, None, {}
         self.opened, self.prompts = 0, []
 
     def call(self, path, interface, method, *args):
         if self.error:
             raise self.error
         assert interface == "org.freedesktop.Secret." + self.INTERFACES[method], (interface, method)
+        if method in self.replies:
+            return self.replies[method]
         return getattr(self, method)(path, *args)
 
     def prompt(self, path):
@@ -373,11 +376,40 @@ class SecretServiceTest(unittest.TestCase):
         self.keyring.answer = False
         self.assertEqual(self.failure(lambda: self.store.write(FAKE_KEY)), UNREACHABLE)
 
-    def test_a_keyring_that_cant_be_reached_leaves_a_plain_message_and_a_key_for_this_session_only(self):
+    def use_in_keystore(self):
         for p in (mock.patch.object(keystore, "store", self.store), mock.patch.object(keystore, "entered", ""),
                   mock.patch.object(keystore, "saved", ""), mock.patch.object(keystore, "note", "")):
             p.start()
             self.addCleanup(p.stop)
+
+    def test_a_reply_that_isnt_a_secret_at_the_start_is_a_plain_status_not_a_crash(self):
+        self.use_in_keystore()
+        self.store.write(FAKE_KEY)
+        for secret in [], [b"sk-ant-bare-bytes"], [("/s", b"", "sk-ant-not-bytes", "text/plain")], [(b"",)]:
+            with self.subTest(secret=secret):
+                self.keyring.replies = {"GetSecret": secret}
+                keystore.note = ""
+                keystore.load()  # before the window shows: anything but OSError would stop the app
+                self.assertEqual((keystore.key(), keystore.status(), self.keyring.sessions),
+                                 ("", "The saved key couldn't be read: the keyring can't be reached.", set()))
+
+    def test_a_reply_of_the_wrong_shape_is_a_keyring_that_cant_be_reached(self):
+        read, write = self.store.read, lambda: self.store.write(FAKE_KEY)
+        for method, reply, call in (
+                ("SearchItems", [], read), ("SearchItems", ["/item"], read), ("SearchItems", [["/item", 5]], read),
+                ("Unlock", [[]], write), ("Unlock", [["/c"], 5], write), ("Unlock", [{}, "/"], write),
+                ("OpenSession", [""], read), ("OpenSession", ["", 5], read),
+                ("CreateItem", ["/item"], write), ("CreateItem", ["/item", None], write),
+                ("Delete", [b"/"], self.store.delete), ("Delete", [], self.store.delete)):
+            with self.subTest(method=method, reply=reply):
+                self.keyring.replies = {}
+                self.store.write(FAKE_KEY)
+                self.keyring.replies = {method: reply}
+                self.assertEqual(self.failure(call), UNREACHABLE)
+                self.assertEqual(self.keyring.sessions, set())
+
+    def test_a_keyring_that_cant_be_reached_leaves_a_plain_message_and_a_key_for_this_session_only(self):
+        self.use_in_keystore()
         self.keyring.locked, self.keyring.answer = True, False
         with self.assertRaises(SimError) as raised:
             keystore.save(FAKE_KEY)
