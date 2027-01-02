@@ -1,7 +1,8 @@
 """The keyring on Linux: the app's QtDBus calls to the Secret Service. They skip without PySide6.
 
-They run on Windows too, with keystore loaded as Linux loads it. No test opens the real session bus or keyring: each
-one gives the app a fake connection, and QDBusConnection.sessionBus refuses.
+They run on Windows too, with keystore loaded as Linux loads it, except the two classes that need libdbus: those run
+only on Linux, where they must never skip. No test opens the real session bus or keyring: each one gives the app a fake
+connection, or a private one to a QDBusServer in this process, and QDBusConnection.sessionBus refuses.
 """
 import importlib.util
 import os
@@ -29,6 +30,8 @@ FAKE_KEY = "sk-ant-fake-key-for-tests"
 SERVICE, PROMPT = "org.freedesktop.Secret.Service", "org.freedesktop.Secret.Prompt"
 PROMPT_PATH = "/org/freedesktop/secrets/prompt/u1"
 UNREACHABLE = "the keyring can't be reached"
+# Off Linux, Qt's D-Bus arguments stay empty. On Linux these tests must run, and fail rather than skip.
+LIBDBUS = "Qt can build and read D-Bus arguments only with libdbus, which it has on Linux"
 
 
 def load_as_on_linux():
@@ -55,13 +58,6 @@ def reply(message, *values):
     answer = message.createReply()
     answer.setArguments(list(values))
     return answer
-
-
-def libdbus():
-    """Whether Qt has loaded libdbus, so it can build D-Bus arguments: on Linux, not on Windows."""
-    argument = QtDBus.QDBusArgument()
-    argument << "x"
-    return argument.currentSignature() == "s"
 
 
 class FakeBus:
@@ -189,9 +185,19 @@ class SessionBusTest(unittest.TestCase):
         self.assertEqual(self.members(), ["Unlock", "Prompt"])  # asked once, and nothing after it's dismissed
 
 
-@unittest.skipUnless(libdbus(), "needs libdbus, as on Linux, to build D-Bus arguments")
+@unittest.skipUnless(sys.platform.startswith("linux"), LIBDBUS)
 class ArgumentTypesTest(unittest.TestCase):
     """The D-Bus type of each argument, as the Secret Service's methods take them."""
+
+    def test_a_value_the_app_writes_into_an_argument_has_its_own_d_bus_type(self):
+        # What the app's dbus() writes into a QDBusArgument with <<, one value at a time, outside any container. It
+        # runs first (by name), so that if a write goes wrong this says which one, before a wrong type inside a{ss}
+        # can stop the process: libdbus aborts on that.
+        for value, kind in ("text/plain", "s"), (QtDBus.QDBusObjectPath("/s"), "o"), (QtCore.QByteArray(b"k"), "ay"):
+            with self.subTest(kind=kind):
+                argument = QtDBus.QDBusArgument()
+                argument << value
+                self.assertEqual(argument.currentSignature(), kind)
 
     def test_each_argument_has_the_type_the_secret_service_takes(self):
         bus = FakeBus()
@@ -225,17 +231,17 @@ class Receiver(QtCore.QObject):
         self.messages.append(message)
 
 
-def wait_until(done):
+def wait_until(done, what):
     """Let Qt work until done() is true: 5 s at most."""
     deadline = time.monotonic() + 5
     while not done():
         if time.monotonic() > deadline:
-            raise AssertionError("timed out")
+            raise AssertionError(f"timed out after 5 s waiting for {what}")
         QtCore.QCoreApplication.processEvents()
         time.sleep(0.01)
 
 
-@unittest.skipUnless(libdbus(), "needs libdbus, as on Linux, to send D-Bus messages")
+@unittest.skipUnless(sys.platform.startswith("linux"), LIBDBUS)
 class IncomingValuesTest(unittest.TestCase):
     """The Secret Service's replies as Qt hands them back: values that came over D-Bus. They come over a private
     connection in this process, to a QDBusServer on a socket of its own: no bus daemon and no keyring. They come as a
@@ -244,22 +250,23 @@ class IncomingValuesTest(unittest.TestCase):
 
     def setUp(self):
         self.server, self.ends, self.receiver = QtDBus.QDBusServer(), [], Receiver()
-        self.assertTrue(self.server.isConnected())
+        self.assertTrue(self.server.isConnected(),
+                        f"the QDBusServer isn't listening: {self.server.lastError().message()}")
         self.server.newConnection.connect(self.ends.append)  # the server's end of each connection to it
         client = QtDBus.QDBusConnection.connectToPeer(self.server.address(), "mtg-sim-tests-peer")
         self.addCleanup(QtDBus.QDBusConnection.disconnectFromPeer, "mtg-sim-tests-peer")
-        self.assertTrue(client.isConnected())
-        wait_until(lambda: self.ends)
+        self.assertTrue(client.isConnected(), f"no connection to the QDBusServer: {client.lastError().message()}")
+        wait_until(lambda: self.ends, "the server's end of the connection")
         self.addCleanup(lambda: [QtDBus.QDBusConnection.disconnectFromPeer(end.name()) for end in self.ends])
         self.assertTrue(client.connect("", self.PATH, self.INTERFACE, "Values", self.receiver,
-                                       QtCore.SLOT("got(QDBusMessage)")))
+                                       QtCore.SLOT("got(QDBusMessage)")), "the signal's slot wasn't connected")
 
     def carried(self, *values):
         """values, sent over D-Bus and read back by Qt."""
         signal = QtDBus.QDBusMessage.createSignal(self.PATH, self.INTERFACE, "Values")
         signal.setArguments(list(values))
-        self.assertTrue(self.ends[0].send(signal))
-        wait_until(lambda: self.receiver.messages)
+        self.assertTrue(self.ends[0].send(signal), f"the signal wasn't sent: {self.ends[0].lastError().message()}")
+        wait_until(lambda: self.receiver.messages, "the signal to come back")
         return self.receiver.messages.pop().arguments()
 
     def test_a_read_takes_apart_the_replies_qt_hands_back(self):
@@ -270,6 +277,11 @@ class IncomingValuesTest(unittest.TestCase):
         kinds = QtDBus.QDBusArgument.ElementType
         self.assertEqual((type(paths), paths.currentType(), type(structure), structure.currentType()),
                          (QtDBus.QDBusArgument, kinds.ArrayType, QtDBus.QDBusArgument, kinds.StructureType))
+        # Each as python() takes it apart, so a failure here names the value. Later, SecretService would only say
+        # that the keyring can't be reached.
+        self.assertEqual((linux.python(paths), linux.python(structure)), ([item], secret))
+        opened = self.carried(QtDBus.QDBusVariant(""), QtDBus.QDBusObjectPath(session))
+        self.assertEqual([linux.python(value) for value in opened], ["", session])
         replies = {"SearchItems": lambda: [linux.dbus("ao", [item])],
                    "Unlock": lambda: [linux.dbus("ao", [item]), QtDBus.QDBusObjectPath("/")],
                    "OpenSession": lambda: [QtDBus.QDBusVariant(""), QtDBus.QDBusObjectPath(session)],
